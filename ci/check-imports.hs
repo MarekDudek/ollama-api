@@ -58,11 +58,14 @@ allowedImports =
   , ("Data.Maybe", "fromMaybe mapMaybe")
   , ("Data.Scientific", "Scientific base10Exponent coefficient toBoundedInteger toRealFloat")
   , ("Data.Text",
-      "Text all append breakOnEnd dropAround filter isInfixOf isSuffixOf length null pack span strip stripPrefix stripSuffix \
-      \toCaseFold toLower unpack")
+      "Text all append breakOn breakOnEnd drop dropAround filter isInfixOf isPrefixOf isSuffixOf length null \
+      \pack span strip stripPrefix stripSuffix take toCaseFold toLower unpack")
   , ("Data.Text.Encoding", "decodeUtf8 decodeUtf8' encodeUtf8")
-  , ("Data.Time", "NominalDiffTime UTCTime ZonedTime diffUTCTime utctDayTime zonedTimeToUTC")
-  , ("Data.Time.Format.ISO8601", "iso8601ParseM")
+  , ("Data.Time",
+      "LocalTime LocalTime.localTimeOfDay NominalDiffTime TimeOfDay TimeOfDay.todSec UTCTime ZonedTime \
+      \ZonedTime.ZonedTime addDays diffUTCTime localTimeToUTC toGregorian utc utctDay utctDayTime zonedTimeToUTC")
+  , ("Data.Time.Format.ISO8601",
+      "calendarFormat iso8601ParseM localTimeFormat parseFormatExtension timeOfDayFormat withUTCDesignator zonedTimeFormat")
   , ("Data.Word", "Word8")
   , ("Network.URI", "URI URI.uriAuthority URI.uriScheme URIAuth URIAuth.uriRegName URIAuth.uriUserInfo parseURI")
   , ("Numeric.Natural", "Natural")

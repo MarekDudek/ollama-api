@@ -3,6 +3,7 @@
 
 module Ollama.Internal.NativeInference (encodeChat, encodeGenerate, decodeChat, decodeGenerate) where
 
+import Control.Monad (unless, when)
 import Data.Aeson (Key, Object, Value, withObject, (.:), (.:!))
 import Data.Aeson.Decoding.ByteString (bsToTokens)
 import Data.Aeson.Decoding.Tokens (Tokens (TkText))
@@ -15,9 +16,16 @@ import qualified Data.ByteString.Base64 as Base64 (encode)
 import qualified Data.ByteString.Char8 as Char8 (dropWhile, uncons)
 import qualified Data.ByteString.Lazy as LBS (ByteString)
 import Data.Maybe (fromMaybe)
-import Data.Scientific (toRealFloat)
+import Data.Scientific (coefficient, toRealFloat)
 import Data.Text (Text)
+import qualified Data.Text as Text (all, breakOn, drop, isPrefixOf, isSuffixOf, length, null, span, take, unpack)
 import Data.Text.Encoding (decodeUtf8)
+import Data.Time
+  ( LocalTime (localTimeOfDay), TimeOfDay (todSec), ZonedTime (ZonedTime)
+  , addDays, localTimeToUTC, toGregorian, utc, utctDay, utctDayTime
+  )
+import Data.Time.Format.ISO8601
+  ( calendarFormat, localTimeFormat, parseFormatExtension, timeOfDayFormat, withUTCDesignator, zonedTimeFormat )
 import Ollama.GenerationFields (field, formatField, keepAliveField, optional, optionsField, probabilityFields)
 import Ollama.Internal.CheckedJSON (checkStructure)
 import Ollama.Internal.ExactJSON (decodeExact)
@@ -31,8 +39,8 @@ import Ollama.Native.Contracts
 import qualified Ollama.Reply as Reply (nonnegative, optional)
 import Prelude
   ( Bool (True), Double, Either (Left, Right), Maybe (Just, Nothing), String
-  , any, either, fail, foldMap, isInfinite, map, maybe, mempty, not, otherwise, pure, reverse, traverse
-  , ($), (&&), (||), (.), (==), (>), (-), (<>), (<$>), (<*>), (=<<), (>>=)
+  , any, either, fail, foldMap, isInfinite, map, maybe, mempty, not, otherwise, pure, reverse, snd, traverse
+  , ($), (&&), (||), (.), (==), (/=), (>), (>=), (<=), (-), (<>), (<$>), (<*>), (=<<), (>>=)
   )
 
 encodeChat :: Bool -> ChatInput -> LBS.ByteString
@@ -40,38 +48,42 @@ encodeChat streaming input = jsonObject $
   field "model" (modelText model)
   <> Encoding.pair "messages" (Encoding.list encodeMessage messages)
   <> field "stream" streaming
-  <> encodeInferenceOptions (chatInferenceOptions options)
+  <> foldMap thinkField (inferenceThinking inference)
+  <> encodeInferenceOptions inference
   <> arrayField "tools" encodeTool (chatTools options)
   where
     (model, messages, options) = chatInputFields input
+    inference = chatInferenceOptions options
 
 encodeGenerate :: Bool -> GenerateInput -> LBS.ByteString
 encodeGenerate streaming input = jsonObject $
   field "model" (modelText model)
   <> field "prompt" prompt
-  <> (if generateRaw options == Just True then mempty else field "system" system)
-  <> field "stream" streaming
-  <> encodeInferenceOptions (generateInferenceOptions options)
-  <> optional "raw" (generateRaw options)
   <> optional "suffix" (generateSuffix options)
   <> encodeImages (generateImages options)
+  <> (if generateRaw options == Just True then mempty else field "system" system)
+  <> foldMap thinkField (inferenceThinking inference)
+  <> field "stream" streaming
+  <> optional "raw" (generateRaw options)
+  <> encodeInferenceOptions inference
   where
     (model, prompt, system, options) = generateInputFields input
+    inference = generateInferenceOptions options
 
 jsonObject :: Encoding.Series -> LBS.ByteString
 jsonObject = Encoding.encodingToLazyByteString . Encoding.pairs
 
 encodeInferenceOptions :: InferenceOptions -> Encoding.Series
 encodeInferenceOptions options =
-  foldMap thinkField (inferenceThinking options)
-  <> foldMap formatField (inferenceFormat options)
+  foldMap formatField (inferenceFormat options)
   <> foldMap keepAliveField (inferenceKeepAlive options)
   <> foldMap optionsField (inferenceModelOptions options)
   <> foldMap probabilityFields (inferenceLogprobs options)
-  where
-    thinkField UseModelDefault = field "think" (Nothing :: Maybe Bool)
-    thinkField (ThinkEnabled enabled) = field "think" enabled
-    thinkField (ThinkAt level) = field "think" (nonEmptyTextValue level)
+
+thinkField :: ThinkSetting -> Encoding.Series
+thinkField UseModelDefault = field "think" (Nothing :: Maybe Bool)
+thinkField (ThinkEnabled enabled) = field "think" enabled
+thinkField (ThinkAt level) = field "think" (nonEmptyTextValue level)
 
 encodeMessage :: Message -> Encoding.Encoding
 encodeMessage message = Encoding.pairs $
@@ -123,8 +135,14 @@ encodeToolCall call = Encoding.pairs $
     <> Encoding.pair "arguments" (objectEncoding (toolCallArguments call)))
 
 decodeChat :: Bool -> ByteString -> Either ProtocolError (ChatPart, Maybe Metrics)
-decodeChat includeLogprobs bytes = decodeInference ["message"] parsePart bytes
+decodeChat includeLogprobs bytes =
+  decodeInference (["message", "model", "created_at"] <> successKeys) parseResponse bytes
   where
+    parseResponse fields = do
+      done <- fields .: "done"
+      part <- parsePart fields done
+      metrics <- if done then Just <$> parseMetrics (.:! "created_at") fields else pure Nothing
+      pure (part, metrics)
     parsePart fields done = do
       probabilities <- responseLogprobs includeLogprobs fields
       if done && not (KeyMap.member "message" fields)
@@ -140,43 +158,85 @@ decodeChat includeLogprobs bytes = decodeInference ["message"] parsePart bytes
 
 decodeGenerate :: Bool -> ByteString -> Either ProtocolError (GeneratePart, Maybe Metrics)
 decodeGenerate includeLogprobs bytes =
-  decodeInference ["response", "thinking", "tool_calls", "context"] parsePart bytes
+  -- Model and creation time may accompany an error as envelope context.
+  decodeInference (["response", "thinking", "tool_calls", "context"] <> successKeys) parseResponse bytes
   where
+    parseResponse fields = do
+      done <- fields .: "done"
+      part <- parsePart fields done
+      metrics <- parseMetrics parseCreatedAt fields
+      pure (part, if done then Just metrics else Nothing)
+    parseCreatedAt fields = traverse parseGenerateTimestamp =<< fields .:! "created_at"
     parsePart fields done = GeneratePart
+      -- The prepared API has always accepted omitted text on terminal records.
       <$> (if done then fromMaybe "" <$> fields .:! "response" else fields .: "response")
       <*> fields .:! "thinking"
       <*> parseToolCalls (Right bytes) fields
       <*> responseLogprobs includeLogprobs fields
 
-decodeInference :: [Key] -> (Object -> Bool -> Parser part) -> ByteString
+parseGenerateTimestamp :: Text -> Parser Text
+parseGenerateTimestamp timestamp = do
+  let (whole, decimalAndOffset) = Text.span (\c -> c /= '.' && c /= ',') timestamp
+  -- A signed extended date and clock with a numeric offset fits in 26 characters.
+  unless (Text.length whole <= 26) (fail "invalid created_at timestamp")
+  bounded <- if Text.null decimalAndOffset
+    then pure whole
+    else do
+      let (digits, offset) = Text.span (\c -> '0' <= c && c <= '9') (Text.drop 1 decimalAndOffset)
+      unless (not (Text.null digits) && Text.length offset <= 6) (fail "invalid created_at timestamp")
+      when (Text.isPrefixOf "T24" (snd (Text.breakOn "T" whole))) $
+        unless (Text.all (== '0') digits) (fail "invalid created_at end-of-day fraction")
+      -- The calendar parser uses picosecond precision and backtracks over digits.
+      pure (whole <> "." <> Text.take 12 digits <> offset)
+  let calendarInput = Text.unpack bounded
+  -- The calendar parser converts offsets without checking their component ranges.
+  case reverse calendarInput of
+    m2 : m1 : ':' : h2 : h1 : sign : _ | offsetSign sign -> checkOffset [h1, h2] [m1, m2]
+    m2 : m1 : h2 : h1 : sign : _ | offsetSign sign -> checkOffset [h1, h2] [m1, m2]
+    h2 : h1 : sign : _ | offsetSign sign -> checkOffset [h1, h2] "00"
+    _ -> pure ()
+  ZonedTime local zone <- if Text.isSuffixOf "Z" bounded
+    then (\time -> ZonedTime time utc) <$> parseFormatExtension utcLocal calendarInput
+    else parseFormatExtension zoned calendarInput
+  when (todSec (localTimeOfDay local) >= 60) $ do
+    let instant = localTimeToUTC zone local
+        (_, _, nextDayOfMonth) = toGregorian (addDays 1 (utctDay instant))
+    -- Only the last UTC minute can produce a seconds-since-midnight value of 86400 or more.
+    unless (utctDayTime instant >= 86400 && nextDayOfMonth == 1) (fail "invalid created_at leap second")
+  pure timestamp
+  where
+    offsetSign sign = sign == '+' || sign == '-'
+    checkOffset :: String -> String -> Parser ()
+    checkOffset hours minutes =
+      unless (hours <= "23" && minutes <= "59") (fail "invalid created_at time zone offset")
+    utcLocal format = withUTCDesignator (localTimeFormat (calendarFormat format) (timeOfDayFormat format))
+    zoned format = zonedTimeFormat (calendarFormat format) (timeOfDayFormat format) format
+
+decodeInference :: [Key] -> (Object -> Parser (part, Maybe Metrics)) -> ByteString
   -> Either ProtocolError (part, Maybe Metrics)
-decodeInference partKeys parsePart bytes = do
+decodeInference conflictingKeys parseSuccess bytes = do
   value <- malformed (decodeExact bytes)
   result <- malformed (parseEither (withObject "inference response" parseResponse) value)
   either (Left . ProviderError) Right result
   where
     parseResponse fields
       | KeyMap.member "error" fields =
-          if any (\key -> KeyMap.member key fields) (partKeys <> responseKeys)
+          if any (\key -> KeyMap.member key fields) conflictingKeys
             then fail "Ollama error object contains inference fields"
             else Left <$> fields .: "error"
-      | otherwise = do
-          done <- fields .: "done"
-          part <- parsePart fields done
-          metrics <- if done then Just <$> parseMetrics fields else pure Nothing
-          pure (Right (part, metrics))
+      | otherwise = Right <$> parseSuccess fields
     malformed = either (Left . MalformedResponse) Right
 
-responseKeys :: [Key]
-responseKeys =
-  [ "done", "done_reason", "model", "created_at", "logprobs", "total_duration", "load_duration"
+successKeys :: [Key]
+successKeys =
+  [ "done", "done_reason", "logprobs", "total_duration", "load_duration"
   , "prompt_eval_count", "prompt_eval_cached_count", "prompt_eval_duration", "eval_count", "eval_duration"
   ]
 
-parseMetrics :: Object -> Parser Metrics
-parseMetrics fields = Metrics
+parseMetrics :: (Object -> Parser (Maybe Text)) -> Object -> Parser Metrics
+parseMetrics parseCreatedAt fields = Metrics
   <$> fields .:! "model"
-  <*> fields .:! "created_at"
+  <*> parseCreatedAt fields
   <*> fields .:! "done_reason"
   <*> nonnegative "total_duration"
   <*> nonnegative "load_duration"
@@ -198,7 +258,7 @@ responseLogprobs requested fields
     token record = do
       text <- record .: "token"
       probability <- record .: "logprob"
-      if probability > 0 || isInfinite (toRealFloat probability :: Double)
+      if coefficient probability > 0 || isInfinite (toRealFloat probability :: Double)
         then fail "expected a finite nonpositive log probability"
         else TokenProbability text probability <$> record .:! "bytes"
 
