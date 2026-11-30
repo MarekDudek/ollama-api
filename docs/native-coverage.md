@@ -137,3 +137,5 @@ implemented contracts. Evidence is static.
   mode. [Pinned Generate handler](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L444-L530),
   [pinned Chat handler](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2910),
   [hosted thinking capability](https://docs.ollama.com/capabilities/thinking).
+- The prepared Generate response rules and their offline fixtures are
+  recorded in the [native Generate contract decisions](prepared-operations.md#native-generate-contract-decisions).
