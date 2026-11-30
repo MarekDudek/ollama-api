@@ -1,0 +1,447 @@
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE NoImplicitPrelude #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Bind exact request bytes or upload digest metadata to a matching status
+-- and response view. Build inputs with "Ollama.Native.Contracts" and split
+-- NDJSON with "Ollama.Native.Framing". HTTP execution, credentials, raw
+-- relay and file uploads belong to the application. A shared effectful
+-- executor with @Client@, @runSingle@ and @runStream@ is future design.
+module Ollama.Native.Operations
+  ( PreparedSingle, PreparedStream, PreparedUpload
+  , RequestHead, requestMethod, requestPath, requestQuery, requestDestination, requestContentType
+  , RequestIdentity (..), requestIdentity
+  , Destination (..), BodyBytes (..), SingleBody (..), Record (..)
+  , singleRequest, streamRequest, uploadRequest
+  , singleResponse, streamResponse, uploadResponse, interpretBody
+  , prepareChat, prepareChatStream, prepareGenerate, prepareGenerateStream
+  , prepareEmbed, prepareBlobHead, prepareBlobUpload
+  , prepareTags, prepareShow, preparePS, prepareVersion
+  , prepareCreate, prepareCreateStream, preparePull, preparePullStream, preparePush, preparePushStream
+  , prepareCopy, prepareDelete
+  , prepareSystemOne, prepareUsage, prepareBalance, prepareWebSearch, prepareWebFetch
+  ) where
+
+import Data.Aeson (Key, Object, withObject, (.:))
+import qualified Data.Aeson as Aeson (toEncoding)
+import qualified Data.Aeson.Encoding as Encoding (Encoding, encodingToLazyByteString, list, pair, pairs)
+import qualified Data.Aeson.KeyMap as KeyMap (member)
+import Data.Aeson.Types (Parser, parseEither)
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS (drop, null)
+import qualified Data.ByteString.Base64 as Base64 (encode)
+import qualified Data.ByteString.Lazy as LBS (ByteString)
+import qualified Data.List.NonEmpty as NonEmpty (length, toList)
+import Data.Text (Text)
+import Data.Text.Encoding (decodeUtf8)
+import qualified Ollama.Account as Account (balanceEndpoint, decodeBalance, decodeUsage, encodeUsageQuery, usageEndpoint)
+import Ollama.BlobDigest
+  ( blobCheckMethod, blobContentType, blobPath, blobPresenceStatuses, blobUploadMethod, blobUploadStatuses )
+import qualified Ollama.Delete as Delete (deleteContentType, deleteMethod, deletePath, deleteSuccessStatus, encodeDeleteRequest)
+import Ollama.GenerationFields (field, keepAliveField, optional, optionsField)
+import Ollama.Internal.ExactJSON (decodeExact)
+import Ollama.Internal.JSONEndpoint
+  ( JSONEndpoint, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus )
+import Ollama.Internal.NativeInference (decodeChat, decodeGenerate, encodeChat, encodeGenerate)
+import Ollama.Internal.NativeModels (decodeShowResult, encodeShowInput)
+import qualified Ollama.Models as Models (decodeModels, decodeRunning, modelsEndpoint, runningEndpoint, showEndpoint)
+import qualified Ollama.Native as Native
+  ( Transfer (Pull, Push), completeProgress, copyEndpoint, createEndpoint, decodeCopy, decodeProgress, decodeVersion
+  , encodeCopy, encodeCreate, encodeTransfer, transferEndpoint, versionEndpoint
+  )
+import Ollama.Native.Contracts
+  ( AvailableModel, Balance, BlobDigest, BlobPresence, BlobUpload, ChatFinal (..), ChatInput, ChatOptions (..), ChatPart
+  , CopyRequest, CopyStatus, CreateConfig, DeleteRequest
+  , Destination (..), EmbedInput (..), EmbedItem (..), EmbedMetrics (..), EmbedOptions (..), EmbedRequest
+  , EmbedTarget (..), Embeddings (..), GenerateFinal (..), GenerateInput, GenerateOptions (..)
+  , GeneratePart, InferenceOptions (inferenceLogprobs), InputError (..), MediaItem, Metrics
+  , FetchRequest, FetchResult, Model, Progress, ProtocolError (..), PullInput (..), PushInput (..)
+  , Reply, RequestIdentity (..), RunningModel, SearchRequest, SearchResult, ServerVersion, ShowInput, ShowResult
+  , SystemOneRequest, SystemOneResponse, TextInputs (..), UnexpectedStatus (..), Usage, UsageQuery
+  , chatInputFields, embedRequestFields, generateInputFields, mediaItemFields, modelText, nonEmptyTextValue
+  )
+import qualified Ollama.Reply as Reply (FixedFields (..), decodeReply, nonnegative, optional, replyValue)
+import qualified Ollama.SystemOne as SystemOne (decodeSystemOneResponse, encodeSystemOneRequest, systemOneEndpoint)
+import qualified Ollama.Web as Web (decodeFetch, decodeSearch, encodeFetch, encodeSearch, fetchEndpoint, searchEndpoint)
+import Prelude
+  ( Bool (False, True), Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
+  , any, fail, fmap, foldMap, length, lookup, maybe, null, otherwise, pure, traverse
+  , ($), (.), (/=), (==), (+), (<>), (<$), (<$>), (<*>), (=<<), (>>=), (||)
+  )
+
+-- | Request metadata. The path is origin-relative and the query is encoded
+-- without a leading question mark.
+data RequestHead = RequestHead Destination ByteString ByteString ByteString (Maybe ByteString)
+  deriving (Eq, Show)
+
+requestMethod :: RequestHead -> ByteString
+requestMethod (RequestHead _ method _ _ _) = method
+
+requestPath :: RequestHead -> ByteString
+requestPath (RequestHead _ _ path _ _) = path
+
+requestQuery :: RequestHead -> ByteString
+requestQuery (RequestHead _ _ _ query _) = query
+
+-- | The origin profile the caller resolves before sending the request.
+requestDestination :: RequestHead -> Destination
+requestDestination (RequestHead destination _ _ _ _) = destination
+
+requestContentType :: RequestHead -> Maybe ByteString
+requestContentType (RequestHead _ _ _ _ media) = media
+
+-- | The route's identity requirement, without credential material.
+requestIdentity :: RequestHead -> RequestIdentity
+requestIdentity (RequestHead destination _ path _ _) = case destination of
+  ConfiguredServer
+    | path == endpointPath Account.usageEndpoint || path == endpointPath Account.balanceEndpoint ->
+        SignedInServerAccount
+    | otherwise -> ConfiguredByExecutor
+  OllamaCloud
+    | path == endpointPath Models.modelsEndpoint -> PublicCloudCatalog
+    | otherwise -> DirectCloudBearer
+
+-- | An absent request body or the exact prepared JSON bytes.
+data BodyBytes = NoBody | JSONBytes LBS.ByteString
+  deriving (Eq, Show)
+
+-- | The response body rule selected by the actual HTTP status. Use
+-- 'interpretBody' to apply it to the delivered bytes.
+data SingleBody a
+  = RequiredBody (ByteString -> Either ProtocolError a)
+    -- ^ Zero bytes yield 'MissingBody'.
+  | OptionalBody a (ByteString -> Either ProtocolError a)
+    -- ^ Zero bytes select the stored value. Other bytes are decoded.
+  | RequireEmpty a
+    -- ^ Zero bytes select the stored value. Other bytes yield 'UnexpectedBody'.
+
+-- | Protocol evidence from one record. A terminal result can carry its own
+-- delta in 'finalMessage' or 'finalOutput'. Handle that delta once and stop
+-- interpreting the stream before any remaining bytes.
+data Record part final = Progress part | Terminal final
+  deriving (Eq, Show)
+
+data PreparedSingle a = PreparedSingle RequestHead BodyBytes [(Int, SingleBody a)]
+
+data PreparedStream part final = PreparedStream RequestHead BodyBytes Int
+  (ByteString -> Either ProtocolError (Record part final))
+
+-- | A blob upload contract whose request view carries metadata and a digest.
+-- The caller supplies and verifies the actual upload source.
+data PreparedUpload a = PreparedUpload RequestHead BlobDigest [(Int, SingleBody a)]
+
+singleRequest :: PreparedSingle a -> (RequestHead, BodyBytes)
+singleRequest (PreparedSingle request body _) = (request, body)
+
+streamRequest :: PreparedStream part final -> (RequestHead, BodyBytes)
+streamRequest (PreparedStream request body _ _) = (request, body)
+
+uploadRequest :: PreparedUpload a -> (RequestHead, BlobDigest)
+uploadRequest (PreparedUpload request digest _) = (request, digest)
+
+-- | Select a response body rule using the actual status.
+singleResponse :: PreparedSingle a -> Int -> Either UnexpectedStatus (SingleBody a)
+singleResponse (PreparedSingle _ _ statuses) = acceptedStatus statuses
+
+-- | Select a decoder using the actual status. Feed it one nonblank record at
+-- a time. The application should report premature EOF when the stream ends
+-- without terminal evidence.
+streamResponse :: PreparedStream part final -> Int
+  -> Either UnexpectedStatus (ByteString -> Either ProtocolError (Record part final))
+streamResponse (PreparedStream _ _ accepted decode) status
+  | status == accepted = Right decode
+  | otherwise = Left (UnexpectedStatus status)
+
+-- | Select the upload response body rule using the actual status.
+uploadResponse :: PreparedUpload a -> Int -> Either UnexpectedStatus (SingleBody a)
+uploadResponse (PreparedUpload _ _ statuses) = acceptedStatus statuses
+
+acceptedStatus :: [(Int, a)] -> Int -> Either UnexpectedStatus a
+acceptedStatus statuses status = maybe (Left (UnexpectedStatus status)) Right (lookup status statuses)
+
+-- | Apply a selected body rule to the delivered bytes. JSON whitespace
+-- counts as body bytes.
+interpretBody :: SingleBody a -> ByteString -> Either ProtocolError a
+interpretBody (RequiredBody decode) bytes
+  | BS.null bytes = Left MissingBody
+  | otherwise = decode bytes
+interpretBody (OptionalBody empty decode) bytes
+  | BS.null bytes = Right empty
+  | otherwise = decode bytes
+interpretBody (RequireEmpty value) bytes
+  | BS.null bytes = Right value
+  | otherwise = Left UnexpectedBody
+
+prepareChat :: Destination -> ChatInput -> PreparedSingle ChatFinal
+prepareChat destination input =
+  let !logprobs = chatProbabilityRequested input
+  in jsonSingle destination "/api/chat" (encodeChat False input) (singleInference ChatFinal (decodeChat logprobs))
+
+prepareChatStream :: Destination -> ChatInput -> PreparedStream ChatPart ChatFinal
+prepareChatStream destination input =
+  let !logprobs = chatProbabilityRequested input
+  in jsonStream destination "/api/chat" (encodeChat True input) (streamInference ChatFinal (decodeChat logprobs))
+
+prepareGenerate :: Destination -> GenerateInput -> PreparedSingle GenerateFinal
+prepareGenerate destination input =
+  let !logprobs = generateProbabilityRequested input
+  in jsonSingle destination "/api/generate" (encodeGenerate False input)
+       (singleInference GenerateFinal (decodeGenerate logprobs))
+
+prepareGenerateStream :: Destination -> GenerateInput -> PreparedStream GeneratePart GenerateFinal
+prepareGenerateStream destination input =
+  let !logprobs = generateProbabilityRequested input
+  in jsonStream destination "/api/generate" (encodeGenerate True input)
+       (streamInference GenerateFinal (decodeGenerate logprobs))
+
+chatProbabilityRequested :: ChatInput -> Bool
+chatProbabilityRequested input =
+  let (_, _, options) = chatInputFields input in requestsLogprobs (chatInferenceOptions options)
+
+generateProbabilityRequested :: GenerateInput -> Bool
+generateProbabilityRequested input =
+  let (_, _, _, options) = generateInputFields input in requestsLogprobs (generateInferenceOptions options)
+
+requestsLogprobs :: InferenceOptions -> Bool
+requestsLogprobs = maybe False (\_ -> True) . inferenceLogprobs
+
+singleInference :: (part -> Metrics -> final)
+  -> (ByteString -> Either ProtocolError (part, Maybe Metrics)) -> ByteString -> Either ProtocolError final
+singleInference complete decode bytes = do
+  (part, metrics) <- decode bytes
+  maybe (Left IncompleteSingle) (Right . complete part) metrics
+
+streamInference :: (part -> Metrics -> final) -> (ByteString -> Either ProtocolError (part, Maybe Metrics))
+  -> ByteString -> Either ProtocolError (Record part final)
+streamInference complete decode bytes = do
+  (part, metrics) <- decode bytes
+  pure (maybe (Progress part) (Terminal . complete part) metrics)
+
+jsonSingle :: Destination -> ByteString -> LBS.ByteString
+  -> (ByteString -> Either ProtocolError a) -> PreparedSingle a
+jsonSingle destination path bytes decode =
+  PreparedSingle (jsonPost destination path) (JSONBytes bytes) [(200, RequiredBody decode)]
+
+jsonStream :: Destination -> ByteString -> LBS.ByteString
+  -> (ByteString -> Either ProtocolError (Record part final)) -> PreparedStream part final
+jsonStream destination path bytes =
+  PreparedStream (jsonPost destination path) (JSONBytes bytes) 200
+
+jsonPost :: Destination -> ByteString -> RequestHead
+jsonPost destination path = RequestHead destination "POST" path "" (Just "application/json")
+
+-- | Prepare embeddings for the selected input profile. The decoder checks
+-- the vector count against the encoded inputs and requires nonempty vectors
+-- of consistent width. An explicit local empty batch expects zero vectors.
+prepareEmbed :: EmbedTarget -> EmbedRequest -> Either InputError (PreparedSingle (Reply Embeddings))
+prepareEmbed target request = do
+  (!count, inputEncoding) <- encodeEmbedInput target input
+  let bytes = Encoding.encodingToLazyByteString $ Encoding.pairs $
+        field "model" (modelText model)
+        <> Encoding.pair "input" inputEncoding
+        <> optional "truncate" (embedTruncate options)
+        <> optional "dimensions" (embedDimensions options)
+        <> foldMap keepAliveField (embedKeepAlive options)
+        <> foldMap optionsField (embedModelOptions options)
+  pure (jsonSingle destination "/api/embed" bytes (decodeEmbeddings count))
+  where
+    (model, input, options) = embedRequestFields request
+    destination = case target of
+      PortableEmbed selected -> selected
+      LocalEmbedExtensions -> ConfiguredServer
+
+encodeEmbedInput :: EmbedTarget -> EmbedInput -> Either InputError (Int, Encoding.Encoding)
+encodeEmbedInput _ (TextInput text) = Right $ case text of
+  TextOne value -> (1, Aeson.toEncoding (nonEmptyTextValue value))
+  TextBatch items -> (NonEmpty.length items, Aeson.toEncoding (NonEmpty.toList items))
+encodeEmbedInput target@(PortableEmbed _) _ = Left (UnsupportedEmbedInput target)
+encodeEmbedInput LocalEmbedExtensions (MediaOne item) = Right (1, encodeMediaItem item)
+encodeEmbedInput LocalEmbedExtensions (MediaBatch items) =
+  Right (NonEmpty.length items, Encoding.list encodeItem (NonEmpty.toList items))
+  where
+    encodeItem (EmbedText text) = Aeson.toEncoding text
+    encodeItem (EmbedMedia media) = encodeMediaItem media
+encodeEmbedInput LocalEmbedExtensions EmptyBatch = Right (0, Aeson.toEncoding ([] :: [Text]))
+
+encodeMediaItem :: MediaItem -> Encoding.Encoding
+encodeMediaItem item = Encoding.pairs $
+  optional "text" text <> optional "image" (base64 <$> image) <> optional "audio" (base64 <$> audio)
+  where
+    (text, image, audio) = mediaItemFields item
+    base64 = decodeUtf8 . Base64.encode
+
+decodeEmbeddings :: Int -> ByteString -> Either ProtocolError (Reply Embeddings)
+decodeEmbeddings expected bytes = case Reply.decodeReply fixedFields parseEmbeddings bytes of
+  Left problem -> Left (MalformedResponse problem)
+  Right (Left providerError) -> embeddingProviderError bytes providerError
+  Right (Right reply) -> reply <$ validateVectors expected (Reply.replyValue reply)
+  where
+    fixedFields = Reply.FixedFields embeddingKeys []
+
+embeddingKeys :: [Key]
+embeddingKeys = ["embeddings", "model", "total_duration", "load_duration", "prompt_eval_count"]
+
+-- The existing Reply decoder recognizes error envelopes. Check for mixed
+-- success fields on that path before presenting the error as a provider error.
+embeddingProviderError :: ByteString -> Text -> Either ProtocolError a
+embeddingProviderError bytes message =
+  case decodeExact bytes >>= parseEither (withObject "embedding error" hasSuccessFields) of
+    Left problem -> Left (MalformedResponse problem)
+    Right () -> Left (ProviderError message)
+  where
+    hasSuccessFields fields
+      | any (\key -> KeyMap.member key fields) embeddingKeys = fail "Ollama error object contains embedding fields"
+      | otherwise = pure ()
+
+parseEmbeddings :: Object -> Parser Embeddings
+parseEmbeddings fields = do
+  items <- fields .: "embeddings"
+  metrics <- EmbedMetrics <$> Reply.optional fields "model"
+    <*> nonnegative "total_duration" <*> nonnegative "load_duration" <*> nonnegative "prompt_eval_count"
+  let width = case items of
+        [] -> Nothing
+        first : _ -> Just (length first)
+  pure (Embeddings items width metrics)
+  where
+    nonnegative key = traverse Reply.nonnegative =<< Reply.optional fields key
+
+validateVectors :: Int -> Embeddings -> Either ProtocolError ()
+validateVectors expected result
+  | actual /= expected = Left (EmbeddingCardinality expected actual)
+  | Just index <- firstEmpty 0 items = Left (EmptyEmbeddingVector index)
+  | Just width <- vectorWidth result = checkWidths width 0 items
+  | otherwise = Right ()
+  where
+    items = vectors result
+    actual = length items
+    firstEmpty _ [] = Nothing
+    firstEmpty !index (item : rest)
+      | null item = Just index
+      | otherwise = firstEmpty (index + 1) rest
+    checkWidths _ _ [] = Right ()
+    checkWidths width !index (item : rest)
+      | length item /= width = Left (InconsistentEmbeddingWidth index width (length item))
+      | otherwise = checkWidths width (index + 1) rest
+
+prepareBlobHead :: BlobDigest -> PreparedSingle BlobPresence
+prepareBlobHead digest =
+  PreparedSingle (RequestHead ConfiguredServer blobCheckMethod (blobPath digest) "" Nothing)
+    NoBody (fmap RequireEmpty <$> blobPresenceStatuses)
+
+prepareBlobUpload :: BlobDigest -> PreparedUpload BlobUpload
+prepareBlobUpload digest =
+  PreparedUpload (RequestHead ConfiguredServer blobUploadMethod (blobPath digest) "" (Just blobContentType))
+    digest (fmap RequireEmpty <$> blobUploadStatuses)
+
+prepareTags :: Destination -> PreparedSingle (Reply [AvailableModel])
+prepareTags destination = prepareGet destination Models.modelsEndpoint "" (providerResult Models.decodeModels)
+
+prepareShow :: ShowInput -> PreparedSingle (Reply ShowResult)
+prepareShow input = prepareJSON ConfiguredServer Models.showEndpoint (encodeShowInput input)
+  (RequiredBody (providerResult (decodeShowResult input)))
+
+preparePS :: PreparedSingle (Reply [RunningModel])
+preparePS = prepareGet ConfiguredServer Models.runningEndpoint "" (providerResult Models.decodeRunning)
+
+prepareVersion :: PreparedSingle (Reply ServerVersion)
+prepareVersion = prepareGet ConfiguredServer Native.versionEndpoint "" (providerResult Native.decodeVersion)
+
+prepareCreate :: Model -> CreateConfig -> PreparedSingle (Reply Progress)
+prepareCreate model config =
+  lifecycleSingle Native.createEndpoint (Native.encodeCreate model (Just False) config)
+
+prepareCreateStream :: Model -> CreateConfig -> PreparedStream (Reply Progress) (Reply Progress)
+prepareCreateStream model config =
+  lifecycleStream Native.createEndpoint (Native.encodeCreate model (Just True) config)
+
+preparePull :: PullInput -> PreparedSingle (Reply Progress)
+preparePull input = lifecycleSingle (Native.transferEndpoint Native.Pull) (encodePull False input)
+
+preparePullStream :: PullInput -> PreparedStream (Reply Progress) (Reply Progress)
+preparePullStream input = lifecycleStream (Native.transferEndpoint Native.Pull) (encodePull True input)
+
+encodePull :: Bool -> PullInput -> LBS.ByteString
+encodePull streaming (PullInput model runner insecure) = case runner of
+  Nothing -> Native.encodeTransfer model (Just streaming) insecure
+  Just value -> Encoding.encodingToLazyByteString $ Encoding.pairs $
+    optional "insecure" (if insecure then Just True else Nothing)
+      <> field "model" (modelText model) <> field "runner" (nonEmptyTextValue value) <> field "stream" streaming
+
+preparePush :: PushInput -> PreparedSingle (Reply Progress)
+preparePush (PushInput model insecure) =
+  lifecycleSingle (Native.transferEndpoint Native.Push) (Native.encodeTransfer model (Just False) insecure)
+
+preparePushStream :: PushInput -> PreparedStream (Reply Progress) (Reply Progress)
+preparePushStream (PushInput model insecure) =
+  lifecycleStream (Native.transferEndpoint Native.Push) (Native.encodeTransfer model (Just True) insecure)
+
+lifecycleSingle :: JSONEndpoint -> LBS.ByteString -> PreparedSingle (Reply Progress)
+lifecycleSingle endpoint bytes = prepareJSON ConfiguredServer endpoint bytes (RequiredBody decodeSingle)
+  where
+    decodeSingle raw = do
+      record <- decodeLifecycle raw
+      case record of
+        Terminal reply -> Right reply
+        Progress _ -> Left IncompleteSingle
+
+lifecycleStream :: JSONEndpoint -> LBS.ByteString -> PreparedStream (Reply Progress) (Reply Progress)
+lifecycleStream endpoint bytes =
+  PreparedStream (endpointHead ConfiguredServer endpoint "" (Just (endpointContentType endpoint)))
+    (JSONBytes bytes) (endpointSuccessStatus endpoint) decodeLifecycle
+
+decodeLifecycle :: ByteString -> Either ProtocolError (Record (Reply Progress) (Reply Progress))
+decodeLifecycle raw = do
+  reply <- providerResult Native.decodeProgress raw
+  pure (if Native.completeProgress (Reply.replyValue reply) then Terminal reply else Progress reply)
+
+prepareCopy :: CopyRequest -> PreparedSingle (Maybe (Reply CopyStatus))
+prepareCopy request = prepareJSON ConfiguredServer Native.copyEndpoint (Native.encodeCopy request)
+  (OptionalBody Nothing (providerResult Native.decodeCopy))
+
+prepareDelete :: DeleteRequest -> PreparedSingle ()
+prepareDelete request = PreparedSingle
+  (RequestHead ConfiguredServer Delete.deleteMethod Delete.deletePath "" (Just Delete.deleteContentType))
+  (JSONBytes (Delete.encodeDeleteRequest request)) [(Delete.deleteSuccessStatus, RequireEmpty ())]
+
+prepareSystemOne :: Destination -> SystemOneRequest -> PreparedSingle SystemOneResponse
+prepareSystemOne destination request = prepareJSON destination SystemOne.systemOneEndpoint
+  (SystemOne.encodeSystemOneRequest request) (RequiredBody (providerResult (SystemOne.decodeSystemOneResponse request)))
+
+prepareUsage :: Destination -> UsageQuery -> PreparedSingle (Reply Usage)
+prepareUsage destination query = prepareGet destination Account.usageEndpoint encodedQuery
+  (providerResult (Account.decodeUsage query))
+  where
+    -- The legacy encoder always includes '?'. The executor view excludes it.
+    encodedQuery = BS.drop 1 (Account.encodeUsageQuery query)
+
+prepareBalance :: Destination -> PreparedSingle (Reply Balance)
+prepareBalance destination =
+  prepareGet destination Account.balanceEndpoint "" (providerResult Account.decodeBalance)
+
+prepareWebSearch :: SearchRequest -> PreparedSingle (Reply [SearchResult])
+prepareWebSearch request = prepareJSON OllamaCloud Web.searchEndpoint (Web.encodeSearch request)
+  (RequiredBody (providerResult Web.decodeSearch))
+
+prepareWebFetch :: FetchRequest -> PreparedSingle (Reply FetchResult)
+prepareWebFetch request = prepareJSON OllamaCloud Web.fetchEndpoint (Web.encodeFetch request)
+  (RequiredBody (providerResult Web.decodeFetch))
+
+prepareGet :: Destination -> JSONEndpoint -> ByteString
+  -> (ByteString -> Either ProtocolError a) -> PreparedSingle a
+prepareGet destination endpoint query decode =
+  PreparedSingle (endpointHead destination endpoint query Nothing) NoBody
+    [(endpointSuccessStatus endpoint, RequiredBody decode)]
+
+prepareJSON :: Destination -> JSONEndpoint -> LBS.ByteString -> SingleBody a -> PreparedSingle a
+prepareJSON destination endpoint bytes decode =
+  PreparedSingle (endpointHead destination endpoint "" (Just (endpointContentType endpoint)))
+    (JSONBytes bytes) [(endpointSuccessStatus endpoint, decode)]
+
+endpointHead :: Destination -> JSONEndpoint -> ByteString -> Maybe ByteString -> RequestHead
+endpointHead destination endpoint = RequestHead destination (endpointMethod endpoint) (endpointPath endpoint)
+
+providerResult :: (ByteString -> Either String (Either Text a)) -> ByteString -> Either ProtocolError a
+providerResult decode bytes = case decode bytes of
+  Left problem -> Left (MalformedResponse problem)
+  Right (Left message) -> Left (ProviderError message)
+  Right (Right result) -> Right result
