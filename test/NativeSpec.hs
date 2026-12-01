@@ -444,6 +444,71 @@ main = hspec $ do
       (const () <$> embedInput model EmptyBatch (defaultEmbedOptions {embedDimensions = Just 0}))
         `shouldBe` Left (NonPositiveDimensions 0)
 
+  describe "prepared legacy embeddings" $ do
+    it "encodes exactly one explicit prompt with the pinned field order and omission rules" $ do
+      model <- fixtureModel
+      options <- right (validateObject "{ \"temperature\":0.0, \"seed\":3 }")
+      emptyOptions <- right (validateObject "{}")
+      let request = LegacyEmbeddingsRequest model (Just "variant") "" Nothing Nothing
+          plain = request {legacyEmbeddingsRunner = Nothing}
+          check input = checkJSON (singleRequest (prepareLegacyEmbeddings input))
+            ConfiguredServer "/api/embeddings" . JSONBytes
+      check plain "{\"model\":\"fixture\",\"prompt\":\"\",\"options\":null}"
+      check (plain {legacyEmbeddingsRunner = Just "", legacyEmbeddingsOptions = Just emptyOptions})
+        "{\"model\":\"fixture\",\"prompt\":\"\",\"options\":{}}"
+      check (request {legacyEmbeddingsPrompt = "a\nb", legacyEmbeddingsKeepAlive = Just (KeepAliveString "5m"),
+                      legacyEmbeddingsOptions = Just options})
+        ("{\"model\":\"fixture\",\"runner\":\"variant\",\"prompt\":\"a\\nb\",\"keep_alive\":\"5m\","
+          <> "\"options\":{ \"temperature\":0.0, \"seed\":3 }}")
+      check (plain {legacyEmbeddingsKeepAlive = Just UnloadImmediately})
+        "{\"model\":\"fixture\",\"prompt\":\"\",\"keep_alive\":0,\"options\":null}"
+      check (plain {legacyEmbeddingsKeepAlive = Just KeepIndefinitely})
+        "{\"model\":\"fixture\",\"prompt\":\"\",\"keep_alive\":-1,\"options\":null}"
+
+    it "retains an ordered float64 vector and exact bytes, including the empty local reply" $ do
+      model <- fixtureModel
+      let prepare prompt = prepareLegacyEmbeddings (LegacyEmbeddingsRequest model Nothing prompt Nothing Nothing)
+          raw = " { \"embedding\":[0.25,-0.5,16777217,1.7976931348623157e308,5e-324,1e-1000000], \"future\":true }\n"
+      body <- right (singleResponse (prepare "sample") 200)
+      reply <- right (interpretBody body raw)
+      legacyEmbedding (replyValue reply) `shouldBe`
+        [0.25, -0.5, 16777217, 1.7976931348623157e308, encodeFloat 1 (-1074), 0]
+      replyBytes reply `shouldBe` raw
+      loadBody <- right (singleResponse (prepare "") 200)
+      (legacyEmbedding . replyValue <$> interpretBody loadBody "{\"embedding\":[]}") `shouldBe` Right []
+      (legacyEmbedding . replyValue <$> interpretBody body "{\"embedding\":[]}") `shouldBe` Right []
+
+    it "preserves the sign of float64 zeros and keeps the original response bytes" $ do
+      model <- fixtureModel
+      let prepared = prepareLegacyEmbeddings (LegacyEmbeddingsRequest model Nothing "sample" Nothing Nothing)
+          raw = " { \"future\":{\"embedding\":[0]}, \"emb\\u0065dding\" : "
+            <> "[ -0 , 0, -0.0, -0e20, -0E-3, -0.00E+01, -1e-1000000, 1 ] }\n"
+      body <- right (singleResponse prepared 200)
+      reply <- right (interpretBody body raw)
+      let values = legacyEmbedding (replyValue reply)
+      values `shouldBe` [0, 0, 0, 0, 0, 0, 0, 1]
+      map isNegativeZero values `shouldBe` [True, False, True, True, True, True, True, False]
+      replyBytes reply `shouldBe` raw
+
+    it "requires a JSON body at status 200 and rejects invalid envelopes and components" $ do
+      model <- fixtureModel
+      let prepared = prepareLegacyEmbeddings (LegacyEmbeddingsRequest model Nothing "sample" Nothing Nothing)
+      forM_ [201, 204, 400, 404, 500] $ \status ->
+        (() <$ singleResponse prepared status) `shouldBe` Left (UnexpectedStatus status)
+      body <- right (singleResponse prepared 200)
+      interpretBody body "" `shouldBe` Left MissingBody
+      interpretBody body "{\"error\":\"runner failed\"}" `shouldBe` Left (ProviderError "runner failed")
+      forM_
+        [ " ", "[]", "{}", "{\"embeddings\":[[1]]}", "{\"embedding\":null}", "{\"embedding\":1}"
+        , "{\"embedding\":{}}", "{\"embedding\":[[1]]}", "{\"embedding\":[1,\"2\"]}", "{\"embedding\":[null]}"
+        , "{\"embedding\":[true]}", "{\"embedding\":[NaN]}", "{\"embedding\":[Infinity]}"
+        , "{\"embedding\":[1,1.7976931348623159e308]}", "{\"embedding\":[-1e1000000]}"
+        , "{\"embedding\":[1e9223372036854775808]}", "{\"embedding\":[],\"emb\\u0065dding\":[]}"
+        , "{\"embedding\":[],\"future\":{\"x\":1,\"x\":2}}", "{\"embedding\":[]}{}"
+        , "{\"error\":null}", "{\"error\":\"runner failed\",\"embedding\":[]}"
+        , "{\"embedding\":null,\"error\":\"runner failed\"}", "{\"error\":\"a\",\"error\":\"b\"}"
+        ] $ \invalid -> interpretBody body invalid `shouldSatisfy` malformed
+
   describe "prepared blobs" $
     it "binds the canonical path, status and empty-body rule without an upload source" $ do
       digest <- right (parseBlobDigest "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")

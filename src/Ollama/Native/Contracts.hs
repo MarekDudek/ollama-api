@@ -23,6 +23,7 @@ module Ollama.Native.Contracts
   , MediaItem, mediaItem, mediaItemFields
   , EmbedOptions (..), defaultEmbedOptions, EmbedRequest, embedInput, embedRequestFields
   , Embeddings (..), EmbedMetrics (..)
+  , LegacyEmbeddingsRequest (..), LegacyEmbeddings (..)
   , AvailableModel (..), RunningModel (..), ModelDetails (..), ServerVersion (..)
   , ServerReadiness (..), ServerStatus (..), CloudStatus (..)
   , ShowInput (..), ShowSelection (..), defaultShowInput
@@ -81,7 +82,7 @@ import Ollama.SystemOne
   )
 import Ollama.Web (FetchRequest, FetchResult (..), SearchRequest, SearchResult (..), mkFetchRequest, mkSearchRequest)
 import Prelude
-  ( Bool (True), Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
+  ( Bool (True), Double, Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
   , maybe, not, otherwise, (<=)
   )
 
@@ -399,5 +400,21 @@ data EmbedMetrics = EmbedMetrics
   , embeddingTotalDuration :: Maybe Int64
   , embeddingLoadDuration :: Maybe Int64
   , embeddingPromptEvalCount :: Maybe Int64
+  }
+  deriving (Eq, Show)
+
+-- | One prompt for the legacy @POST /api/embeddings@ route. An empty prompt
+-- explicitly requests the server's load-only behavior.
+data LegacyEmbeddingsRequest = LegacyEmbeddingsRequest
+  { legacyEmbeddingsModel :: Model
+  , legacyEmbeddingsRunner :: Maybe Text
+  , legacyEmbeddingsPrompt :: Text
+  , legacyEmbeddingsKeepAlive :: Maybe KeepAlive
+  , legacyEmbeddingsOptions :: Maybe CheckedObject
+  }
+
+-- | The ordered double-precision vector from the legacy route, possibly empty.
+newtype LegacyEmbeddings = LegacyEmbeddings
+  { legacyEmbedding :: [Double]
   }
   deriving (Eq, Show)

@@ -96,6 +96,24 @@ install_root=$("${stack_cmd[@]}" path --local-install-root)
   > "$work/registration.txt"
 python3 "$root/ci/check-package.py" registration "$work/registration.txt" "$install_root"
 
+reject_legacy_prompt() {
+  local fixture=$1 diagnostic=$2 detail=$3 log="probes/$1.log"
+  if "${stack_cmd[@]}" exec ghc -- -fno-code -i -hide-all-packages -Wall -Wcompat -Werror \
+      -Werror=missing-fields -package base -package "$package" \
+      "$root/ci/consumer/$fixture.hs" > "$log" 2>&1; then
+    printf 'Legacy prompt fixture unexpectedly compiled: %s\n' "$fixture" >&2
+    return 1
+  fi
+  if ! grep -Eq -- "$diagnostic" "$log" || ! grep -Eq -- "$detail" "$log"; then
+    cat "$log" >&2
+    return 1
+  fi
+}
+
+reject_legacy_prompt PromptMissing 'Werror=missing-fields' 'legacyEmbeddingsPrompt ::'
+reject_legacy_prompt PromptNull "Couldn't match expected type .*Text" 'with actual type .*Maybe'
+printf 'Verified that the packaged consumer rejects omitted and null legacy prompts\n'
+
 reject_import() {
   local module=$1 member=$2 reason=$3 file="probes/${1}${2:+.$2}"
   printf 'module Probe where\nimport %s%s\n' "$module" "${member:+ ($member)}" > "$file.hs"

@@ -430,6 +430,41 @@ at request construction and rejects an empty vector array on decode.
 The media fixture illustrates JSON shape and decoder evidence. Its bytes are
 synthetic and carry no promise about a model accepting those media contents.
 
+### Legacy embeddings
+
+```haskell
+prepareLegacyEmbeddings :: LegacyEmbeddingsRequest -> PreparedSingle (Reply LegacyEmbeddings)
+legacyEmbedding :: LegacyEmbeddings -> [Double]
+```
+
+`prepareLegacyEmbeddings` sends `POST /api/embeddings` to the configured
+server. Use `LegacyEmbeddingsRequest` with a `Model`, optional runner, one
+`Text` prompt, optional `KeepAlive` and optional `CheckedObject` options.
+The pinned handler forwards cloud model references before its local runner
+and prompt handling. [Pinned request and reply types](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/api/types.go#L807-L829) ·
+[Pinned handler](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L1434-L1494)
+
+The JSON field order is `model`, `runner` when nonempty, `prompt`,
+`keep_alive` when supplied, then `options`. The prompt always appears as
+a string. On a fresh Go request, a missing or null prompt leaves the
+empty string as its default. The prepared request expresses that case
+with `"prompt":""`. Absent options encode as `"options":null`, matching
+a nil Go map. An explicit empty options object encodes as
+`"options":{}`. Supplied options preserve the checked object's bytes.
+Keep-alive uses the shared `0`, `-1` or duration-string encoding.
+[Go JSON marshalling rules](https://pkg.go.dev/encoding/json#Marshal) ·
+[Go JSON unmarshalling rules](https://pkg.go.dev/encoding/json#Unmarshal)
+
+HTTP 200 requires an exact JSON object with an `embedding` array of
+finite double-precision numbers. The local handler sends
+`{"embedding":[]}` when an empty prompt reaches it after successful
+scheduling. An empty vector is a valid legacy reply. The typed result
+keeps component order and the sign of negative zero. `Reply` retains the
+exact delivered bytes.
+A JSON error envelope at 200 yields `ProviderError`. An error object
+that also contains `embedding` is malformed. Other statuses yield
+`UnexpectedStatus` from `singleResponse`.
+
 ## Blobs
 
 ```haskell

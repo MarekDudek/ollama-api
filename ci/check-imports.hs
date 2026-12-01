@@ -37,7 +37,8 @@ allowedImports =
       \withArray withObject withText")
   , ("Data.Aeson.Decoding.ByteString", "bsToTokens")
   , ("Data.Aeson.Decoding.Tokens",
-      "TkArray TkArray.TkArrayEnd TkArray.TkArrayErr TkArray.TkItem \
+      "Number Number.NumDecimal Number.NumInteger Number.NumScientific \
+      \TkArray TkArray.TkArrayEnd TkArray.TkArrayErr TkArray.TkItem \
       \TkRecord TkRecord.TkPair TkRecord.TkRecordEnd TkRecord.TkRecordErr \
       \Tokens Tokens.TkArrayOpen Tokens.TkErr Tokens.TkLit Tokens.TkNumber Tokens.TkRecordOpen Tokens.TkText")
   , ("Data.Aeson.Encoding", "Encoding Series encodingToLazyByteString list pair pairs unsafeToEncoding")
@@ -108,6 +109,7 @@ allowedImports =
       \EmbedOptions EmbedOptions(..) EmbedRequest EmbedTarget EmbedTarget(..) Embeddings Embeddings(..) \
       \GenerateFinal GenerateFinal(..) GenerateInput GenerateOptions GenerateOptions(..) GeneratePart GeneratePart(..) \
       \InferenceOptions InferenceOptions(..) InferenceOptions.inferenceLogprobs InputError InputError(..) Logprob Logprob(..) \
+      \LegacyEmbeddings(..) LegacyEmbeddingsRequest(..) \
       \MediaItem Message Message(..) Metrics Metrics(..) ProtocolError ProtocolError(..) Reply Role Role(..) \
       \TextInputs TextInputs(..) ThinkSetting ThinkSetting(..) TokenProbability TokenProbability(..) ToolCall ToolCall(..) \
       \ToolDefinition ToolDefinition(..) ToolResultRef ToolResultRef(..) UnexpectedStatus UnexpectedStatus(..) \

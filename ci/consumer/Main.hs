@@ -108,6 +108,17 @@ checkNative model = do
       && Native.vectorWidth (Native.replyValue embedded) == Just 1
       && Ops.interpretBody embedBody "{\"embeddings\":[[1]]}" == Left (Native.EmbeddingCardinality 2 1))
 
+  let legacy = Ops.prepareLegacyEmbeddings (Native.LegacyEmbeddingsRequest model Nothing "" Nothing Nothing)
+      (legacyHead, legacyBytes) = Ops.singleRequest legacy
+      rawLegacy = " { \"embedding\":[] } "
+  legacyBody <- checked (Ops.singleResponse legacy 200)
+  legacyReply <- checked (Ops.interpretBody legacyBody rawLegacy)
+  expect "legacy embeddings route and explicit empty prompt and reply"
+    (Ops.requestPath legacyHead == "/api/embeddings"
+      && legacyBytes == Ops.JSONBytes "{\"model\":\" fixture \",\"prompt\":\"\",\"options\":null}"
+      && Native.replyBytes legacyReply == rawLegacy
+      && Native.legacyEmbedding (Native.replyValue legacyReply) == [])
+
   digest <- checked (Native.parseBlobDigest "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
   absentBody <- checked (Ops.singleResponse (Ops.prepareBlobHead digest) 404)
   let upload = Ops.prepareBlobUpload digest
