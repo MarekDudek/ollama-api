@@ -594,6 +594,67 @@ server connection policy with the executor. The same typed views are
 available in both profiles of System One, usage and balance. See the
 [service profile notes](native-coverage.md#decision-account-and-web-profiles).
 
+## Local account, session and experimental operations
+
+The following operations target the configured server in Ollama v0.40.19.
+Each has an empty query and requires a response body at HTTP 200.
+[Pinned route table](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2418-L2433).
+
+| Preparation | Method and path | Request body | HTTP 200 result | Error body statuses |
+| --- | --- | --- | --- | --- |
+| `prepareMe` | `POST /api/me` | Absent | `Reply UserResponse` | 401, 500, 503 |
+| `prepareSignout` | `POST /api/signout` | Absent | `()` from JSON `null` | 401, 500 |
+| `prepareDisconnect` | `DELETE /api/user/keys/:encodedKey` | Absent | `()` from JSON `null` | 401, 500 |
+| `prepareWebSearchExperimental` | `POST /api/experimental/web_search` | `query`, optional `max_results` | `Reply [SearchResult]` | 400, 401, 403, 429, 500, 502 |
+| `prepareWebFetchExperimental` | `POST /api/experimental/web_fetch` | `url` | `Reply FetchResult` | 400, 401, 403, 429, 500, 502 |
+| `prepareModelRecommendations` | `GET /api/experimental/model-recommendations` | Absent | `Reply ModelRecommendations` | |
+
+Only the web proxies set `application/json` for the request. They reuse
+the direct-cloud web request and success codecs. The account, session and web
+requests carry the `SignedInServerAccount` identity hint. The server signs
+its own upstream requests and the local web handlers discard a caller's
+Authorization header. Recommendations use `ConfiguredByExecutor` and can
+come from built-in defaults or the server cache.
+[Pinned account and web handlers](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2708-L2820),
+[recommendation handler](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2464-L2480).
+
+The account reply includes a UUID, email, name, plan and optional biography,
+avatar URL and first and last names. The local handler supplies `free` when
+the upstream plan is blank. The deprecated DELETE alias calls the same
+handler as `POST /api/signout`. That handler ignores the path parameter and
+signs out the account associated with the server's own key. Pass a nonempty
+segment using only `A–Z`, `a–z`, `0–9`, `-` and `_` to `prepareDisconnect`.
+Preparation preserves the spelling verbatim and returns `InvalidEncodedKey`
+for other input. It validates the path spelling without decoding any key.
+[Pinned account type](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/api/types.go#L1180-L1190),
+[signout handler](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2790-L2820).
+
+Recommendation children retain the model and description, optional context
+length, maximum output tokens, VRAM bytes, required plan and thinking
+metadata. Thinking choices and defaults use booleans or named levels. The
+local handler populates `recommendations` from its list cache or defaults.
+If the cache serves an unsupported thinking descriptor, `recommendationThinking`
+is `Nothing` for that entry, and the reply retains the ordered list and
+the original bytes.
+The SDK's shared response type also declares `mappings` for app-specific
+routes. The pinned local handler emits only `recommendations`.
+[Pinned recommendation types](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/api/types.go#L1016-L1045),
+[pinned thinking type](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/types/model/thinking.go#L9-L15),
+[pinned cache validation and cloning](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/model_recommendations.go#L317-L370).
+
+The listed failure statuses require a JSON object with a string `error`.
+At HTTP 200, a string `error` takes precedence over success fields. Both
+produce `ProviderError "local Ollama returned an error"`. The status is the
+one the application supplied to `singleResponse`. Provider messages, sign-in
+URLs and parser details are discarded from typed errors. A malformed body
+yields `MalformedResponse`, zero bytes yield `MissingBody`, and other
+statuses yield `UnexpectedStatus`. The web proxy can pass through additional
+upstream statuses. The application owns the raw response bytes and any
+diagnostic handling for those responses.
+[Pinned web proxy](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/cloud_proxy.go#L180-L259),
+[upstream rate-limit fixture](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes_web_experimental_test.go#L128-L173),
+[offline library fixtures](../test/NativeSpec.hs).
+
 ## Future design: effectful execution
 
 `Client`, `runSingle`, `runStream`, the raw relay functions and upload

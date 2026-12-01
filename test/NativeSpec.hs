@@ -800,6 +800,153 @@ main = hspec $ do
         `shouldBe` Right (FetchResult (Just "page") Nothing (Just []))
       interpretBody fetchBody "{\"error\":\"denied\"}" `shouldBe` Left (ProviderError "denied")
 
+  describe "configured-server account and experimental operations" $ do
+    it "decodes the local whoami profile and redacts its failure envelopes" $ do
+      checkBodyless (singleRequest prepareMe) "POST" ConfiguredServer SignedInServerAccount "/api/me" ""
+      body <- right (singleResponse prepareMe 200)
+      let fixtureId = "00000000-0000-0000-0000-000000000001"
+          required = "{\"id\":\"" <> fixtureId <> "\",\"email\":\"fixture@example.test\",\"name\":\"fixture\""
+          full = required <> ",\"bio\":\"A bio\",\"avatarurl\":\"https://example.test/avatar\","
+            <> "\"firstname\":\"Test\",\"lastname\":\"Account\",\"plan\":\"pro\",\"future\":1}"
+          basic = required <> ",\"plan\":\"free\"}"
+      reply <- right (interpretBody body full)
+      replyBytes reply `shouldBe` full
+      replyValue reply `shouldBe` UserResponse (Text.decodeUtf8 fixtureId) "fixture@example.test" "fixture"
+        (Just "A bio") (Just "https://example.test/avatar") (Just "Test") (Just "Account") "pro"
+      fmap replyValue (interpretBody body basic) `shouldBe` Right
+        (UserResponse (Text.decodeUtf8 fixtureId) "fixture@example.test" "fixture" Nothing Nothing Nothing Nothing "free")
+      interpretBody body "" `shouldBe` Left MissingBody
+      forM_ ["null", "{}", required <> "}", required <> ",\"plan\":\" \"}",
+        required <> ",\"plan\":\"pro\",\"bio\":null}",
+        "{\"id\":\"invalid\",\"email\":\"\",\"name\":\"fixture\",\"plan\":\"pro\"}"] $ \raw ->
+        interpretBody body raw `shouldSatisfy` malformed
+      checkLocalFailures prepareMe
+        [ (401, "{\"error\":\"unauthorized\",\"signin_url\":\"https://example.test/connect?key=synthetic-secret\"}")
+        , (500, "{\"error\":\"error getting authorization details\"}")
+        , (503, "{\"error\":\"account unavailable\"}")
+        ]
+
+    it "prepares both session routes and requires JSON null for success" $ do
+      alias <- right (prepareDisconnect "Ab0-_cdEF9")
+      forM_ [("POST", "/api/signout", prepareSignout), ("DELETE", "/api/user/keys/Ab0-_cdEF9", alias)] $
+        \(method, path, operation) -> do
+          checkBodyless (singleRequest operation) method ConfiguredServer SignedInServerAccount path ""
+          body <- right (singleResponse operation 200)
+          interpretBody body " \r\nnull\t" `shouldBe` Right ()
+          interpretBody body "" `shouldBe` Left MissingBody
+          forM_ [" ", "{}", "[]", "true", "\"null\"", "null null", "{\"error\":null}"] $ \raw ->
+            interpretBody body raw `shouldSatisfy` malformed
+          checkLocalFailures operation
+            [(401, "{\"error\":\"you are not currently signed in\"}"),
+             (500, "{\"error\":\"there was an error signing out\"}")]
+      forM_ ["", ".", "..", "a/b", "a\\b", "a?query", "a#fragment", "a%2fb", "%252F", "a=", "a+b",
+        "a b", "a\r\nb", "a\NULb", "é", "Ａ"] $ \key ->
+        (const () <$> prepareDisconnect key) `shouldBe` Left InvalidEncodedKey
+
+    it "uses the same JSON payloads for the two local web proxies and direct cloud" $ do
+      search <- right (mkSearchRequest "fixture" (Just 2))
+      defaultSearch <- right (mkSearchRequest "fixture" Nothing)
+      fetch <- right (mkFetchRequest "https://example.test/page")
+      let localSearch = prepareWebSearchExperimental search
+          localFetch = prepareWebFetchExperimental fetch
+      checkJSON (singleRequest localSearch) ConfiguredServer "/api/experimental/web_search"
+        (JSONBytes "{\"max_results\":2,\"query\":\"fixture\"}")
+      checkJSON (singleRequest localFetch) ConfiguredServer "/api/experimental/web_fetch"
+        (JSONBytes "{\"url\":\"https://example.test/page\"}")
+      snd (singleRequest (prepareWebSearchExperimental defaultSearch)) `shouldBe` JSONBytes "{\"query\":\"fixture\"}"
+      forM_ [(singleRequest localSearch, singleRequest (prepareWebSearch search)),
+             (singleRequest localFetch, singleRequest (prepareWebFetch fetch))] $ \((local, bytes), (direct, directBytes)) -> do
+        (requestIdentity local, requestIdentity direct, bytes) `shouldBe` (SignedInServerAccount, DirectCloudBearer, directBytes)
+      searchBody <- right (singleResponse localSearch 200)
+      fetchBody <- right (singleResponse localFetch 200)
+      let searchReply = "{\"results\":[{\"title\":\"Hit\",\"url\":\"https://example.test/page\",\"content\":\"Snippet\"}]}"
+          fetchReply = "{\"title\":\"Page\",\"content\":\"Text\",\"links\":[\"https://example.test/next\"]}"
+      found <- right (interpretBody searchBody searchReply)
+      fetched <- right (interpretBody fetchBody fetchReply)
+      (replyBytes found, replyValue found) `shouldBe`
+        (searchReply, [SearchResult (Just "Hit") (Just "https://example.test/page") (Just "Snippet")])
+      (replyBytes fetched, replyValue fetched) `shouldBe`
+        (fetchReply, FetchResult (Just "Page") (Just "Text") (Just ["https://example.test/next"]))
+      fmap replyValue (interpretBody searchBody "{\"results\":[]}") `shouldBe` Right []
+      fmap replyValue (interpretBody fetchBody "{\"title\":\"Page\",\"content\":\"Text\"}")
+        `shouldBe` Right (FetchResult (Just "Page") (Just "Text") Nothing)
+      interpretBody searchBody "{\"error\":\"synthetic-secret\",\"results\":[]}"
+        `shouldBe` Left (ProviderError "local Ollama returned an error")
+      interpretBody searchBody "{\"results\":[{\"url\":17}]}" `shouldSatisfy` malformed
+      interpretBody fetchBody "{\"links\":[null]}" `shouldSatisfy` malformed
+      let failures operation =
+            [ (400, "{\"error\":\"missing request body\"}")
+            , (403, "{\"error\":\"ollama cloud is disabled: " <> operation <> " is unavailable\"}")
+            , (429, "{\"error\":\"rate limit exceeded\"}")
+            , (500, "{\"error\":\"unable to construct upstream request\"}")
+            , (502, "{\"error\":\"upstream error containing synthetic-secret\"}")
+            ]
+      checkLocalFailures localSearch
+        ((401, "{\"error\":\"unauthorized\",\"signin_url\":\"https://example.test/connect?key=synthetic-secret\"}")
+          : failures "web search")
+      checkLocalFailures localFetch ((401, "{\"error\":\"unauthorized\"}") : failures "web fetch")
+
+    it "decodes ordered recommendation children with their optional cache metadata" $ do
+      checkGet (singleRequest prepareModelRecommendations) ConfiguredServer ConfiguredByExecutor
+        "/api/experimental/model-recommendations" ""
+      checkOnly200 prepareModelRecommendations
+      body <- right (singleResponse prepareModelRecommendations 200)
+      let required = "{\"model\":\"fixture:cloud\",\"description\":\"Remote fixture\""
+          rich = required <> ",\"context_length\":262144,\"max_output_tokens\":32768,\"required_plan\":\"pro\","
+            <> "\"thinking\":{\"values\":[false,\"low\",\"high\"],\"default\":\"high\"}}"
+          sized = "{\"model\":\"fixture-local\",\"description\":\"Local fixture\",\"vram_bytes\":8589934592}"
+          partial = "{\"model\":\"fixture-other\",\"description\":\"\",\"thinking\":{\"values\":null,\"default\":null}}"
+          document entries = "{\"recommendations\":[" <> Char8.intercalate "," entries <> "]}"
+          raw = document [rich, sized, partial]
+      reply <- right (interpretBody body raw)
+      replyBytes reply `shouldBe` raw
+      recommendations (replyValue reply) `shouldBe`
+        [ ModelRecommendation "fixture:cloud" "Remote fixture" (Just 262144) (Just 32768) Nothing (Just "pro")
+            (Just (RecommendationThinking (Just [ThinkingToggle False, ThinkingLevel "low", ThinkingLevel "high"])
+              (Just (ThinkingLevel "high"))))
+        , ModelRecommendation "fixture-local" "Local fixture" Nothing Nothing (Just 8589934592) Nothing Nothing
+        , ModelRecommendation "fixture-other" "" Nothing Nothing Nothing Nothing (Just (RecommendationThinking Nothing Nothing))
+        ]
+      fmap replyValue (interpretBody body (document [])) `shouldBe` Right (ModelRecommendations [])
+      interpretBody body "" `shouldBe` Left MissingBody
+      forM_ ["{\"recommendations\":null}", document ["{}"],
+        document [required <> ",\"context_length\":1.25}"], document [required <> ",\"vram_bytes\":9223372036854775808}"]] $ \invalid ->
+          interpretBody body invalid `shouldSatisfy` malformed
+      checkLocalFailures prepareModelRecommendations []
+
+    it "retains ordered recommendations and reply bytes when a thinking descriptor is unsupported" $ do
+      body <- right (singleResponse prepareModelRecommendations 200)
+      let raw = "{\n\"recommendations\":["
+            <> "{\"model\":\"mixed-values\",\"description\":\"Mixed values\",\"vram_bytes\":8589934592,"
+            <> "\"thinking\":{\"values\":[false,null],\"default\":false}},"
+            <> "{\"model\":\"boolean\",\"description\":\"Boolean thinking\","
+            <> "\"thinking\":{\"values\":[false,true],\"default\":true}},"
+            <> "{\"model\":\"numeric-default\",\"description\":\"Numeric default\","
+            <> "\"thinking\":{\"values\":[false],\"default\":7}}]}\n"
+      reply <- right (interpretBody body raw)
+      replyBytes reply `shouldBe` raw
+      recommendations (replyValue reply) `shouldBe`
+        [ ModelRecommendation "mixed-values" "Mixed values" Nothing Nothing (Just 8589934592) Nothing Nothing
+        , ModelRecommendation "boolean" "Boolean thinking" Nothing Nothing Nothing Nothing
+            (Just (RecommendationThinking (Just [ThinkingToggle False, ThinkingToggle True]) (Just (ThinkingToggle True))))
+        , ModelRecommendation "numeric-default" "Numeric default" Nothing Nothing Nothing Nothing Nothing
+        ]
+
+checkLocalFailures :: (Eq a, Show a) => PreparedSingle a -> [(Int, ByteString)] -> Expectation
+checkLocalFailures operation failures = do
+  forM_ ((200, "{\"error\":\"synthetic-secret\",\"signin_url\":\"https://example.test/connect?key=synthetic-secret\"}") : failures) $
+    \(status, raw) -> do
+      body <- right (singleResponse operation status)
+      interpretBody body raw `shouldBe` Left (ProviderError "local Ollama returned an error")
+      forM_ ["{\"error\":false}", "{\"error\":\"a\",\"error\":\"b\"}",
+        "{\"synthetic-secret\":1,\"synthetic-secret\":2}"] $ \invalid ->
+          interpretBody body invalid `shouldBe` Left (MalformedResponse "invalid local Ollama response")
+      if status == 200 then pure () else do
+        interpretBody body "" `shouldBe` Left MissingBody
+        interpretBody body "null" `shouldSatisfy` malformed
+  forM_ [199, 201, 202, 204, 299, 300, 404, 418] $ \status ->
+    (const () <$> singleResponse operation status) `shouldBe` Left (UnexpectedStatus status)
+
 usageBucketFixture :: Int -> ByteString
 usageBucketFixture day =
   "{\"from\":\"" <> midnight day <> "\",\"until\":\"" <> untilTime <> "\",\"request_count\":0"

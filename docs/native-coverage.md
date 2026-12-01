@@ -25,8 +25,8 @@ implemented contracts. Evidence is static.
 | Prepared since 0.1.2.0 | `POST /api/web_search`, `POST /api/web_fetch`, `GET /api/balance`, `GET /api/usage` | Direct-cloud web services, and local account proxies or direct-cloud account requests. |
 | Legacy codec only | Image-producing `POST /api/generate` records with `image` and optional progress | The legacy image-output contract remains server-specific. The pinned local generate handler rejects image-generation models. [Image contract](../src/Ollama/Image.hs), [pinned handler](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L493). |
 | Prepared in 0.1.2.0 development | `HEAD /`, `GET /`, `HEAD /api/version`, `HEAD /api/tags`, `GET /api/status` | Configured-server readiness and status. HEAD replies deliver zero body bytes. The GETs return the root message and the server's current cloud settings. [Route table](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2400-L2415), [status handler](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2684-L2692), [status types](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/api/types.go#L1082-L1090). |
-| Absent | `POST /api/me`, `POST /api/signout`, `POST /api/experimental/web_search`, `POST /api/experimental/web_fetch`, `GET /api/experimental/model-recommendations` | Account/session and experimental local endpoints require their own profiles. The Codex Desktop catch-all is a product proxy. |
-| Absent | `POST /api/embeddings`, `DELETE /api/user/keys/:encodedKey`, deprecated generate `context` | The old prompt/single-vector contract is distinct from `/api/embed`. `Ollama.Embed` uses `/api/embed`. The deprecated key route aliases signout. [Pinned SDK types](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/api/types.go). |
+| Prepared in 0.1.2.0 development | `POST /api/me`, `POST /api/signout`, `DELETE /api/user/keys/:encodedKey`, `POST /api/experimental/web_search`, `POST /api/experimental/web_fetch`, `GET /api/experimental/model-recommendations` | Configured-server account, session, web proxy and recommendation contracts. [Request and response rules](prepared-operations.md#local-account-session-and-experimental-operations). |
+| Absent | `POST /api/embeddings`, deprecated generate `context` | The old prompt/single-vector contract is distinct from `/api/embed`. `Ollama.Embed` uses `/api/embed`. [Pinned SDK types](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/api/types.go). |
 | Absent | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` and `/v1/models/:model`, `/v1/responses` and compact, audio transcriptions/translations/speech. Anthropic `/v1/messages`. | External schemas and streaming protocols belong to separate adapters. [OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility), [Anthropic compatibility](https://docs.ollama.com/api/anthropic-compatibility). |
 
 ## Discovery and lifecycle fields
@@ -94,10 +94,10 @@ implemented contracts. Evidence is static.
   submitted form and uses them to validate the answers in both profiles.
   [Pinned handler](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L958),
   [hosted decision profile](https://docs.ollama.com/capabilities/decision#use-a-cloud-model).
-- The pinned account proxies use the configured server's signed-in identity.
-  Direct account requests use the executor's API key. Web search and fetch
-  prepare the hosted paths only. The local experimental paths and their account
-  behavior belong to separate contracts. [Local proxies](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2694-L2734),
+- The pinned account and experimental web proxies use the configured server's
+  signed-in identity. Direct account and web requests use the executor's API
+  key. The local web handlers discard the caller's Authorization header and
+  sign their own requests to the hosted web paths. [Local proxies](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2694-L2734),
   [hosted usage](https://docs.ollama.com/api/cloud-usage), [hosted balance](https://docs.ollama.com/api/balance),
   [hosted web APIs](https://docs.ollama.com/capabilities/web-search).
 
