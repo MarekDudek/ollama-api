@@ -4,6 +4,9 @@ These versions record development history before the first Hackage upload.
 
 ## 0.1.2.0
 
+- Added opt-in `prepareTagsDiscovery` and `prepareShowDiscovery` for
+  best-effort catalogues, with full unsigned 64-bit sizes and explicit
+  field states for remote markers and capabilities.
 - Adopted the MIT licence and individual author and maintainer metadata.
 - Added prepared discovery and lifecycle operations for catalog, model
   details, running models, version, create, pull, push, copy and delete.

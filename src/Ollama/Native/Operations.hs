@@ -17,6 +17,7 @@ module Ollama.Native.Operations
   , prepareChat, prepareChatStream, prepareGenerate, prepareGenerateStream
   , prepareEmbed, prepareBlobHead, prepareBlobUpload
   , prepareTags, prepareShow, preparePS, prepareVersion
+  , prepareTagsDiscovery, prepareShowDiscovery
   , prepareCreate, prepareCreateStream, preparePull, preparePullStream, preparePush, preparePushStream
   , prepareCopy, prepareDelete
   , prepareSystemOne, prepareUsage, prepareBalance, prepareWebSearch, prepareWebFetch
@@ -43,7 +44,7 @@ import Ollama.Internal.ExactJSON (decodeExact)
 import Ollama.Internal.JSONEndpoint
   ( JSONEndpoint, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus )
 import Ollama.Internal.NativeInference (decodeChat, decodeGenerate, encodeChat, encodeGenerate)
-import Ollama.Internal.NativeModels (decodeShowResult, encodeShowInput)
+import Ollama.Internal.NativeModels (decodeShowDiscovery, decodeShowResult, decodeTagsDiscovery, encodeShowInput)
 import qualified Ollama.Models as Models (decodeModels, decodeRunning, modelsEndpoint, runningEndpoint, showEndpoint)
 import qualified Ollama.Native as Native
   ( Transfer (Pull, Push), completeProgress, copyEndpoint, createEndpoint, decodeCopy, decodeProgress, decodeVersion
@@ -56,11 +57,12 @@ import Ollama.Native.Contracts
   , EmbedTarget (..), Embeddings (..), GenerateFinal (..), GenerateInput, GenerateOptions (..)
   , GeneratePart, InferenceOptions (inferenceLogprobs), InputError (..), MediaItem, Metrics
   , FetchRequest, FetchResult, Model, Progress, ProtocolError (..), PullInput (..), PushInput (..)
-  , Reply, RequestIdentity (..), RunningModel, SearchRequest, SearchResult, ServerVersion, ShowInput, ShowResult
-  , SystemOneRequest, SystemOneResponse, TextInputs (..), UnexpectedStatus (..), Usage, UsageQuery
+  , Reply, RequestIdentity (..), RunningModel, SearchRequest, SearchResult, ServerVersion
+  , ShowDiscoveryResult, ShowInput, ShowResult
+  , SystemOneRequest, SystemOneResponse, TagDiscovery, TextInputs (..), UnexpectedStatus (..), Usage, UsageQuery
   , chatInputFields, embedRequestFields, generateInputFields, mediaItemFields, modelText, nonEmptyTextValue
   )
-import qualified Ollama.Reply as Reply (FixedFields (..), decodeReply, nonnegative, optional, replyValue)
+import qualified Ollama.Reply as Reply (FixedFields (..), ReplyDecoder, decodeReply, nonnegative, optional, replyValue)
 import qualified Ollama.SystemOne as SystemOne (decodeSystemOneResponse, encodeSystemOneRequest, systemOneEndpoint)
 import qualified Ollama.Web as Web (decodeFetch, decodeSearch, encodeFetch, encodeSearch, fetchEndpoint, searchEndpoint)
 import Prelude
@@ -339,6 +341,28 @@ prepareTags destination = prepareGet destination Models.modelsEndpoint "" (provi
 prepareShow :: ShowInput -> PreparedSingle (Reply ShowResult)
 prepareShow input = prepareJSON ConfiguredServer Models.showEndpoint (encodeShowInput input)
   (RequiredBody (providerResult (decodeShowResult input)))
+
+-- | Prepare the inventory request with a best-effort projection of each
+-- model's metadata. A JSON body is required for statuses 200 through 299.
+prepareTagsDiscovery :: Destination -> PreparedSingle (Reply [TagDiscovery])
+prepareTagsDiscovery destination =
+  discoverySingle (endpointHead destination Models.modelsEndpoint "" Nothing) NoBody decodeTagsDiscovery
+
+-- | Prepare Show with a discovery projection of model details, capabilities,
+-- thinking modes and remote markers. A JSON body is required for statuses
+-- 200 through 299.
+prepareShowDiscovery :: ShowInput -> PreparedSingle (Reply ShowDiscoveryResult)
+prepareShowDiscovery input =
+  discoverySingle request (JSONBytes (encodeShowInput input)) (decodeShowDiscovery input)
+  where
+    endpoint = Models.showEndpoint
+    request = endpointHead ConfiguredServer endpoint "" (Just (endpointContentType endpoint))
+
+discoverySingle :: RequestHead -> BodyBytes -> Reply.ReplyDecoder a -> PreparedSingle (Reply a)
+discoverySingle request bytes decode =
+  PreparedSingle request bytes [(status, body) | status <- [200..299]]
+  where
+    body = RequiredBody (providerResult decode)
 
 preparePS :: PreparedSingle (Reply [RunningModel])
 preparePS = prepareGet ConfiguredServer Models.runningEndpoint "" (providerResult Models.decodeRunning)

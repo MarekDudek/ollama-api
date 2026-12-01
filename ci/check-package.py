@@ -43,7 +43,7 @@ def module_files(modules):
 
 
 LIBRARY_FILES = module_files(PUBLIC_MODULES | HIDDEN_MODULES)
-TEST_FILES = {"test/Spec.hs", "test/NativeSpec.hs"}
+TEST_FILES = {"test/Spec.hs", "test/NativeSpec.hs", "test/DiscoveryChecks.hs"}
 USER_DOCS = {
     "README.md", "CHANGELOG.md", "docs/native-coverage.md",
     "docs/prepared-operations.md",
