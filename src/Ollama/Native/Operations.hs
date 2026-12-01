@@ -15,7 +15,7 @@ module Ollama.Native.Operations
   , singleRequest, streamRequest, uploadRequest
   , singleResponse, streamResponse, uploadResponse, interpretBody
   , prepareChat, prepareChatStream, prepareGenerate, prepareGenerateStream
-  , prepareEmbed, prepareBlobHead, prepareBlobUpload
+  , prepareEmbed, prepareLegacyEmbeddings, prepareBlobHead, prepareBlobUpload
   , prepareRootHead, prepareRoot, prepareVersionHead, prepareTagsHead, prepareStatus
   , prepareTags, prepareShow, preparePS, prepareVersion
   , prepareTagsDiscovery, prepareShowDiscovery
@@ -28,15 +28,22 @@ module Ollama.Native.Operations
 
 import Data.Aeson (Key, Object, Value (Null, Object, String), withObject, (.:))
 import qualified Data.Aeson as Aeson (toEncoding)
+import Data.Aeson.Decoding.ByteString (bsToTokens)
+import Data.Aeson.Decoding.Tokens
+  ( Number (NumDecimal, NumInteger, NumScientific), TkArray (TkArrayEnd, TkItem)
+  , Tokens (TkArrayOpen, TkNumber, TkText)
+  )
 import qualified Data.Aeson.Encoding as Encoding (Encoding, encodingToLazyByteString, list, pair, pairs)
 import qualified Data.Aeson.KeyMap as KeyMap (lookup, member)
 import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS (drop, isPrefixOf, null)
 import qualified Data.ByteString.Base64 as Base64 (encode)
+import qualified Data.ByteString.Char8 as Char8 (dropWhile)
 import qualified Data.ByteString.Lazy as LBS (ByteString)
 import Data.Char (isHexDigit)
 import qualified Data.List.NonEmpty as NonEmpty (length, toList)
+import Data.Scientific (toRealFloat)
 import Data.Text (Text)
 import qualified Data.Text as Text (all, length, null, splitOn, strip)
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -45,6 +52,7 @@ import Ollama.BlobDigest
   ( blobCheckMethod, blobContentType, blobPath, blobPresenceStatuses, blobUploadMethod, blobUploadStatuses )
 import qualified Ollama.Delete as Delete (deleteContentType, deleteMethod, deletePath, deleteSuccessStatus, encodeDeleteRequest)
 import Ollama.GenerationFields (field, keepAliveField, optional, optionsField)
+import Ollama.Internal.CheckedJSON (checkStructure, jsonSpace)
 import Ollama.Internal.ExactJSON (decodeExact)
 import Ollama.Internal.JSONEndpoint
   ( JSONEndpoint, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus, getJSON, postJSON )
@@ -63,6 +71,7 @@ import Ollama.Native.Contracts
   , EmbedTarget (..), Embeddings (..), GenerateFinal (..), GenerateInput, GenerateOptions (..)
   , GeneratePart, InferenceOptions (inferenceLogprobs), InputError (..), MediaItem, Metrics
   , FetchRequest, FetchResult, Model, Progress, ProtocolError (..), PullInput (..), PushInput (..)
+  , LegacyEmbeddings (..), LegacyEmbeddingsRequest (..)
   , ModelRecommendation (..), ModelRecommendations (..), RecommendationThinking (..)
   , Reply, RequestIdentity (..), RunningModel, SearchRequest, SearchResult, ServerVersion
   , ServerReadiness (ServerReadiness), ServerStatus (ServerStatus)
@@ -75,8 +84,9 @@ import qualified Ollama.Reply as Reply (FixedFields (..), ReplyDecoder, decodeRe
 import qualified Ollama.SystemOne as SystemOne (decodeSystemOneResponse, encodeSystemOneRequest, systemOneEndpoint)
 import qualified Ollama.Web as Web (decodeFetch, decodeSearch, encodeFetch, encodeSearch, fetchEndpoint, searchEndpoint)
 import Prelude
-  ( Bool (False, True), Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
-  , all, any, elem, fail, fmap, foldMap, length, lookup, map, maybe, not, null, otherwise, pure, traverse
+  ( Bool (False, True), Double, Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
+  , all, any, either, elem, fail, fmap, foldMap, fromInteger, isInfinite, length, lookup, map, maybe, mempty, not, null
+  , otherwise, pure, reverse, traverse
   , ($), (.), (/=), (==), (<=), (+), (<>), (<$), (<$>), (<*>), (=<<), (>>=), (&&), (||)
   )
 
@@ -289,7 +299,7 @@ encodeMediaItem item = Encoding.pairs $
 decodeEmbeddings :: Int -> ByteString -> Either ProtocolError (Reply Embeddings)
 decodeEmbeddings expected bytes = case Reply.decodeReply fixedFields parseEmbeddings bytes of
   Left problem -> Left (MalformedResponse problem)
-  Right (Left providerError) -> embeddingProviderError bytes providerError
+  Right (Left providerError) -> embeddingProviderError embeddingKeys bytes providerError
   Right (Right reply) -> reply <$ validateVectors expected (Reply.replyValue reply)
   where
     fixedFields = Reply.FixedFields embeddingKeys []
@@ -299,14 +309,14 @@ embeddingKeys = ["embeddings", "model", "total_duration", "load_duration", "prom
 
 -- The existing Reply decoder recognizes error envelopes. Check for mixed
 -- success fields on that path before presenting the error as a provider error.
-embeddingProviderError :: ByteString -> Text -> Either ProtocolError a
-embeddingProviderError bytes message =
+embeddingProviderError :: [Key] -> ByteString -> Text -> Either ProtocolError a
+embeddingProviderError successKeys bytes message =
   case decodeExact bytes >>= parseEither (withObject "embedding error" hasSuccessFields) of
     Left problem -> Left (MalformedResponse problem)
     Right () -> Left (ProviderError message)
   where
     hasSuccessFields fields
-      | any (\key -> KeyMap.member key fields) embeddingKeys = fail "Ollama error object contains embedding fields"
+      | any (\key -> KeyMap.member key fields) successKeys = fail "Ollama error object contains embedding fields"
       | otherwise = pure ()
 
 parseEmbeddings :: Object -> Parser Embeddings
@@ -338,6 +348,67 @@ validateVectors expected result
     checkWidths width !index (item : rest)
       | length item /= width = Left (InconsistentEmbeddingWidth index width (length item))
       | otherwise = checkWidths width (index + 1) rest
+
+-- | Prepare one legacy prompt for the configured server. HTTP 200 carries
+-- one vector under @embedding@. An empty vector is a valid reply.
+prepareLegacyEmbeddings :: LegacyEmbeddingsRequest -> PreparedSingle (Reply LegacyEmbeddings)
+prepareLegacyEmbeddings request =
+  jsonSingle ConfiguredServer "/api/embeddings" bytes decodeLegacyEmbeddings
+  where
+    bytes = Encoding.encodingToLazyByteString $ Encoding.pairs $
+      field "model" (modelText (legacyEmbeddingsModel request))
+      <> foldMap runnerField (legacyEmbeddingsRunner request)
+      <> field "prompt" (legacyEmbeddingsPrompt request)
+      <> foldMap keepAliveField (legacyEmbeddingsKeepAlive request)
+      <> maybe (field "options" Null) optionsField (legacyEmbeddingsOptions request)
+    runnerField runner
+      | Text.null runner = mempty
+      | otherwise = field "runner" runner
+
+decodeLegacyEmbeddings :: ByteString -> Either ProtocolError (Reply LegacyEmbeddings)
+decodeLegacyEmbeddings bytes = case Reply.decodeReply (Reply.FixedFields keys []) parse bytes of
+  Left problem -> Left (MalformedResponse problem)
+  Right (Left message) -> embeddingProviderError keys bytes message
+  Right (Right reply) -> Right reply
+  where
+    keys = ["embedding"]
+    parse _ = LegacyEmbeddings <$> either fail pure (legacyEmbeddingComponents bytes)
+
+-- decodeReply has checked the object and its delimiters before calling this
+-- projection. Keep the start of each number token because Scientific drops
+-- the sign of a zero coefficient.
+legacyEmbeddingComponents :: ByteString -> Either String [Double]
+legacyEmbeddingComponents = findEmbedding . afterDelimiter
+  where
+    afterDelimiter = Char8.dropWhile jsonSpace . BS.drop 1 . Char8.dropWhile jsonSpace
+
+    findEmbedding input = case bsToTokens input of
+      TkText key afterKey
+        | key == "embedding" -> array valueStart
+        | otherwise -> findEmbedding . afterDelimiter =<< checkStructure (bsToTokens valueStart)
+        where valueStart = afterDelimiter afterKey
+      _ -> Left "expected embedding field"
+
+    array input = case bsToTokens input of
+      TkArrayOpen items -> components [] (afterDelimiter input) items
+      _ -> Left "expected an embedding array"
+
+    components acc !input items = case items of
+      TkArrayEnd _ -> Right (reverse acc)
+      TkItem (TkNumber number remaining)
+        | isInfinite value -> Left "embedding component exceeds float64 range"
+        | otherwise -> components (signedValue : acc) (nextComponent input) remaining
+        where
+          !value = toRealFloat $ case number of
+            NumInteger integer -> fromInteger integer
+            NumDecimal decimal -> decimal
+            NumScientific decimal -> decimal
+          !signedValue
+            | value == 0 && "-" `BS.isPrefixOf` input = -0.0
+            | otherwise = value
+      _ -> Left "expected a numeric embedding component"
+
+    nextComponent = afterDelimiter . Char8.dropWhile (\char -> char /= ',' && char /= ']')
 
 prepareBlobHead :: BlobDigest -> PreparedSingle BlobPresence
 prepareBlobHead digest =

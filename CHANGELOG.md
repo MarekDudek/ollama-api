@@ -4,6 +4,8 @@ These versions record development history before the first Hackage upload.
 
 ## 0.1.2.0
 
+- Added `prepareLegacyEmbeddings` for `POST /api/embeddings`, with one
+  required string prompt and a typed double-precision vector.
 - Added six prepared local account, session and experimental operations,
   including the legacy signout alias and typed model recommendations.
 - Added prepared configured-server readiness and status for `HEAD /`,
