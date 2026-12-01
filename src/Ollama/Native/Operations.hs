@@ -16,6 +16,7 @@ module Ollama.Native.Operations
   , singleResponse, streamResponse, uploadResponse, interpretBody
   , prepareChat, prepareChatStream, prepareGenerate, prepareGenerateStream
   , prepareEmbed, prepareBlobHead, prepareBlobUpload
+  , prepareRootHead, prepareRoot, prepareVersionHead, prepareTagsHead, prepareStatus
   , prepareTags, prepareShow, preparePS, prepareVersion
   , prepareTagsDiscovery, prepareShowDiscovery
   , prepareCreate, prepareCreateStream, preparePull, preparePullStream, preparePush, preparePushStream
@@ -42,7 +43,7 @@ import qualified Ollama.Delete as Delete (deleteContentType, deleteMethod, delet
 import Ollama.GenerationFields (field, keepAliveField, optional, optionsField)
 import Ollama.Internal.ExactJSON (decodeExact)
 import Ollama.Internal.JSONEndpoint
-  ( JSONEndpoint, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus )
+  ( JSONEndpoint, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus, getJSON )
 import Ollama.Internal.NativeInference (decodeChat, decodeGenerate, encodeChat, encodeGenerate)
 import Ollama.Internal.NativeModels (decodeShowDiscovery, decodeShowResult, decodeTagsDiscovery, encodeShowInput)
 import qualified Ollama.Models as Models (decodeModels, decodeRunning, modelsEndpoint, runningEndpoint, showEndpoint)
@@ -52,12 +53,14 @@ import qualified Ollama.Native as Native
   )
 import Ollama.Native.Contracts
   ( AvailableModel, Balance, BlobDigest, BlobPresence, BlobUpload, ChatFinal (..), ChatInput, ChatOptions (..), ChatPart
+  , CloudStatus (CloudStatus)
   , CopyRequest, CopyStatus, CreateConfig, DeleteRequest
   , Destination (..), EmbedInput (..), EmbedItem (..), EmbedMetrics (..), EmbedOptions (..), EmbedRequest
   , EmbedTarget (..), Embeddings (..), GenerateFinal (..), GenerateInput, GenerateOptions (..)
   , GeneratePart, InferenceOptions (inferenceLogprobs), InputError (..), MediaItem, Metrics
   , FetchRequest, FetchResult, Model, Progress, ProtocolError (..), PullInput (..), PushInput (..)
   , Reply, RequestIdentity (..), RunningModel, SearchRequest, SearchResult, ServerVersion
+  , ServerReadiness (ServerReadiness), ServerStatus (ServerStatus)
   , ShowDiscoveryResult, ShowInput, ShowResult
   , SystemOneRequest, SystemOneResponse, TagDiscovery, TextInputs (..), UnexpectedStatus (..), Usage, UsageQuery
   , chatInputFields, embedRequestFields, generateInputFields, mediaItemFields, modelText, nonEmptyTextValue
@@ -334,6 +337,42 @@ prepareBlobUpload :: BlobDigest -> PreparedUpload BlobUpload
 prepareBlobUpload digest =
   PreparedUpload (RequestHead ConfiguredServer blobUploadMethod (blobPath digest) "" (Just blobContentType))
     digest (fmap RequireEmpty <$> blobUploadStatuses)
+
+-- | Prepare @HEAD /@. HTTP 200 requires zero delivered body bytes.
+prepareRootHead :: PreparedSingle ()
+prepareRootHead = prepareReadinessHead "/"
+
+-- | Prepare @GET /@. HTTP 200 requires the exact plain-text readiness message.
+prepareRoot :: PreparedSingle ServerReadiness
+prepareRoot = PreparedSingle (RequestHead ConfiguredServer "GET" "/" "" Nothing)
+  NoBody [(200, RequiredBody decodeRoot)]
+  where
+    decodeRoot bytes
+      | bytes == "Ollama is running" = Right (ServerReadiness (decodeUtf8 bytes))
+      | otherwise = Left (MalformedResponse "expected Ollama is running")
+
+-- | Prepare @HEAD /api/version@. HTTP 200 requires zero delivered body bytes.
+prepareVersionHead :: PreparedSingle ()
+prepareVersionHead = prepareReadinessHead (endpointPath Native.versionEndpoint)
+
+-- | Prepare @HEAD /api/tags@ on the configured server. HTTP 200 requires
+-- zero delivered body bytes.
+prepareTagsHead :: PreparedSingle ()
+prepareTagsHead = prepareReadinessHead (endpointPath Models.modelsEndpoint)
+
+prepareReadinessHead :: ByteString -> PreparedSingle ()
+prepareReadinessHead path = PreparedSingle (RequestHead ConfiguredServer "HEAD" path "" Nothing)
+  NoBody [(200, RequireEmpty ())]
+
+-- | Prepare @GET /api/status@ on the configured server. HTTP 200 requires
+-- a JSON response with the cloud setting and its source.
+prepareStatus :: PreparedSingle (Reply ServerStatus)
+prepareStatus = prepareGet ConfiguredServer (getJSON "/api/status") "" (providerResult decodeStatus)
+  where
+    decodeStatus = Reply.decodeReply fields $ \body ->
+      ServerStatus <$> (body .: "cloud" >>= withObject "cloud status" parseCloud)
+    parseCloud cloud = CloudStatus <$> cloud .: "disabled" <*> cloud .: "source"
+    fields = Reply.FixedFields [] [("cloud", Reply.FixedFields ["disabled", "source"] [])]
 
 prepareTags :: Destination -> PreparedSingle (Reply [AvailableModel])
 prepareTags destination = prepareGet destination Models.modelsEndpoint "" (providerResult Models.decodeModels)

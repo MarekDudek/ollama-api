@@ -50,6 +50,7 @@ main = do
   expect "reply bytes and typed projection"
     (replyBytes reply == body && replyValue reply == FetchResult (Just "fixture") Nothing (Just []))
   checkNative model
+  checkReadiness
   checkOrdinary model
   mapM_ snd discoveryChecks
   putStrLn "Packaged consumer passed"
@@ -118,6 +119,26 @@ checkNative model = do
       && Ops.interpretBody absentBody "" == Right Native.BlobAbsent
       && Ops.interpretBody existing "" == Right Native.BlobExisting
       && Ops.interpretBody created "" == Right Native.BlobCreated)
+
+checkReadiness :: IO ()
+checkReadiness = do
+  mapM_ checkHead
+    [("/", Ops.prepareRootHead), ("/api/version", Ops.prepareVersionHead), ("/api/tags", Ops.prepareTagsHead)]
+  rootBody <- checked (Ops.singleResponse Ops.prepareRoot 200)
+  root <- checked (Ops.interpretBody rootBody "Ollama is running")
+  expect "typed root readiness" (Native.readinessText root == "Ollama is running")
+  statusBody <- checked (Ops.singleResponse Ops.prepareStatus 200)
+  status <- checked (Ops.interpretBody statusBody "{\"cloud\":{\"disabled\":false,\"source\":\"\"}}")
+  expect "typed configured-server cloud status"
+    (Native.replyValue status == Native.ServerStatus (Native.CloudStatus False ""))
+  where
+    checkHead (path, operation) = do
+      let (request, requestBody) = Ops.singleRequest operation
+      body <- checked (Ops.singleResponse operation 200)
+      expect "configured-server HEAD readiness"
+        (Ops.requestMethod request == "HEAD" && Ops.requestPath request == path
+          && Ops.requestIdentity request == Ops.ConfiguredByExecutor && requestBody == Ops.NoBody
+          && Ops.interpretBody body "" == Right ())
 
 checkOrdinary :: Native.Model -> IO ()
 checkOrdinary model = do

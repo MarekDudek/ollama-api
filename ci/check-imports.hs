@@ -114,7 +114,8 @@ allowedImports =
       \chatInputFields embedRequestFields generateInputFields mediaItemFields modelText nonEmptyTextValue \
       \AvailableModel Balance CopyRequest CopyStatus CreateConfig DeleteRequest FetchRequest FetchResult Model \
       \Progress PullInput(..) PushInput(..) RequestIdentity(..) RunningModel SearchRequest SearchResult \
-      \ServerVersion ShowDiscoveryResult ShowInput ShowResult SystemOneRequest SystemOneResponse TagDiscovery Usage UsageQuery")
+      \ServerVersion ShowDiscoveryResult ShowInput ShowResult SystemOneRequest SystemOneResponse TagDiscovery Usage UsageQuery \
+      \CloudStatus CloudStatus.CloudStatus ServerReadiness ServerReadiness.ServerReadiness ServerStatus ServerStatus.ServerStatus")
   , ("Ollama.Reply",
       "FixedFields(..) Reply ReplyDecoder WireTime decodeReply nonnegative optional parseWireTime \
       \replyBytes replyDocument replyFields replyValue utcTime")

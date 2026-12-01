@@ -4,6 +4,8 @@ These versions record development history before the first Hackage upload.
 
 ## 0.1.2.0
 
+- Added prepared configured-server readiness and status for `HEAD /`,
+  `GET /`, `HEAD /api/version`, `HEAD /api/tags` and `GET /api/status`.
 - Added opt-in `prepareTagsDiscovery` and `prepareShowDiscovery` for
   best-effort catalogues, with full unsigned 64-bit sizes and explicit
   field states for remote markers and capabilities.

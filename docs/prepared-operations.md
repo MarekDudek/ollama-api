@@ -458,6 +458,31 @@ An offline upload fixture can pair ASCII `abc` with
 Use the same prepared upload to interpret both simulated empty replies.
 The digest and request head are the extent of the pure upload request view.
 
+## Server readiness and status
+
+These requests use `ConfiguredServer` and `ConfiguredByExecutor`. Each
+sends an empty query and `NoBody` with no request content type.
+
+| Preparation | Method and path | HTTP 200 body and result |
+| --- | --- | --- |
+| `prepareRootHead` | `HEAD /` | Zero bytes, returning `()` |
+| `prepareRoot` | `GET /` | Exact plain text `Ollama is running`, exposed as `ServerReadiness` via `readinessText` |
+| `prepareVersionHead` | `HEAD /api/version` | Zero bytes, returning `()` |
+| `prepareTagsHead` | `HEAD /api/tags` | Zero bytes, returning `()` |
+| `prepareStatus` | `GET /api/status` | JSON, returning `Reply ServerStatus` |
+
+Other statuses yield `UnexpectedStatus`. Pass the delivered bytes to
+`interpretBody`. Any bytes on a HEAD 200 yield `UnexpectedBody`. Both GETs
+require a body and yield `MissingBody` on zero bytes. For the root GET, any
+nonempty bytes other than the exact message yield `MalformedResponse`.
+
+For status, use `serverCloudStatus (replyValue reply)` to read the
+`CloudStatus`. It requires a Boolean `cloudDisabled` and text `cloudSource`,
+which may be empty. `Reply` retains the bytes and JSON document. A JSON
+provider error envelope with a string `error` yields `ProviderError`.
+Invalid JSON or a mismatched status schema yields `MalformedResponse`.
+Connection settings and request execution belong to the application.
+
 ## Discovery and model management
 
 All requests in this section admit HTTP 200. Catalog, runtime and version
