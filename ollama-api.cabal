@@ -79,6 +79,8 @@ library
 test-suite ollama-api-native-test
   type: exitcode-stdio-1.0
   main-is: NativeSpec.hs
+  other-modules:
+      DiscoveryChecks
   hs-source-dirs:
       test
   ghc-options: -Wall -Wcompat

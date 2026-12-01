@@ -5,6 +5,7 @@ build-type: Simple
 
 executable ollama-api-consumer
   main-is: Main.hs
+  other-modules: DiscoveryChecks
   build-depends: base >=4.14 && <5, bytestring >=0.12 && <1, ollama-api ==0.1.2.0
   default-language: Haskell2010
   ghc-options: -Wall -Wcompat -Werror

@@ -67,7 +67,8 @@ tests:
   ollama-api-native-test:
     main: NativeSpec.hs
     source-dirs: test
-    other-modules: []
+    other-modules:
+      - DiscoveryChecks
     dependencies:
       - ollama-api
       - bytestring >= 0.12 && < 1

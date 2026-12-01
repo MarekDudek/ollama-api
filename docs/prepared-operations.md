@@ -467,6 +467,8 @@ use GET with no body or request content type. Show and management send JSON.
 | --- | --- | --- | --- |
 | `prepareTags` | `GET /api/tags` | Configured server or public Ollama Cloud catalog | `Reply [AvailableModel]` |
 | `prepareShow` | `POST /api/show` | Configured server | `Reply ShowResult` |
+| `prepareTagsDiscovery` | `GET /api/tags` | Configured server or public Ollama Cloud catalog | `Reply [TagDiscovery]` |
+| `prepareShowDiscovery` | `POST /api/show` | Configured server | `Reply ShowDiscoveryResult` |
 | `preparePS` | `GET /api/ps` | Configured server | `Reply [RunningModel]` |
 | `prepareVersion` | `GET /api/version` | Configured server | `Reply ServerVersion` |
 | `prepareCreate`, `prepareCreateStream` | `POST /api/create` | Configured server | Single or streamed `Reply Progress` |
@@ -483,6 +485,39 @@ entries and `showChildDescription` to access each model's full description.
 The configured server clears the manifest selection when proxying an
 explicit cloud reference, so those requests return `ShowModel`.
 [Show fields and provider profiles](native-coverage.md#discovery-and-lifecycle-fields).
+
+### Opt-in discovery projections
+
+Use `prepareTagsDiscovery` and `prepareShowDiscovery` for best-effort
+catalogues. They use the same request metadata and exact body bytes as
+`prepareTags` and `prepareShow`, including the full model reference and
+explicit `verbose:false` when selected. The strict operations accept HTTP
+200. The discovery operations select a required JSON body for statuses
+200 through 299. Zero bytes yield `MissingBody`, a provider error envelope
+yields `ProviderError`, and statuses outside that range yield
+`UnexpectedStatus`.
+
+Tags requires a `models` array of objects. Entries retain their order,
+duplicates and exact name spelling. Names and other ordinary metadata are
+optional. Sizes accept integral numbers across the full unsigned 64-bit
+range. Missing, null or malformed ordinary metadata maps to `Nothing`.
+Within a details object each `ModelDetails` field is projected independently.
+
+Show projects details, capabilities, thinking and remote markers from
+the selected model object. A local `AllManifests` request requires a
+`manifests` array of objects and projects each runner and description.
+An explicit cloud reference uses the single-model projection.
+
+Remote markers, capabilities and thinking use `DiscoveryField`. Missing or
+null fields give `DiscoveryUnknown`, type mismatches give
+`DiscoveryMalformed`, and well-typed fields give `DiscoveryPresent`.
+A capabilities array with any non-string element is malformed as a whole.
+Thinking modes are boolean toggles or provider-defined text levels. The
+advertised modes and default are checked independently. The typed results
+report provider values for the caller to interpret when selecting models.
+Each successful `Reply` retains the full JSON document and original bytes.
+
+### Model management
 
 Build create requests with a model and `parseCreateConfig`. Pull takes
 `PullInput` with a model, optional runner and registry `insecure` flag.

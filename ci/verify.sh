@@ -61,6 +61,7 @@ python3 "$root/ci/check-package.py" doc-links "$PWD/$package"
 
 mkdir consumer probes
 cp -- "$root/ci/consumer/Main.hs" consumer/
+cp -- "$package/test/DiscoveryChecks.hs" consumer/
 cp -- "$root/ci/consumer/consumer.cabal.in" consumer/ollama-api-consumer.cabal
 cp -- "$root/stack.yaml.lock" .
 {

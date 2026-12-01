@@ -12,6 +12,7 @@ import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as Text (decodeUtf8, encodeUtf8)
+import DiscoveryChecks (discoveryChecks)
 import GHC.Conc (disableAllocationLimit, enableAllocationLimit, setAllocationCounter)
 import Ollama.Native.Contracts
 import Ollama.Native.Framing
@@ -579,6 +580,9 @@ main = hspec $ do
         case replyValue result of
           ShowModel description -> showModelfile description `shouldBe` Just "FROM fixture"
           other -> expectationFailure ("expected cloud model description, got " <> show other)
+
+  describe "opt-in prepared model discovery" $
+    mapM_ (uncurry it) discoveryChecks
 
   describe "prepared lifecycle" $ do
     it "writes matching stream bits and keeps checked creation fragments" $ do

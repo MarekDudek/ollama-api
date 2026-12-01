@@ -6,6 +6,7 @@ import Control.Monad (unless)
 import qualified Data.ByteString as BS (ByteString, null)
 import qualified Data.ByteString.Char8 as Char8 (intercalate, pack)
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import DiscoveryChecks (discoveryChecks)
 import Ollama.Endpoint
   ( CloudAuthorization (BearerRequired), cloudAuthorization, cloudHost, cloudOrigin, cloudPort
   , cloudScheme, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus
@@ -50,6 +51,7 @@ main = do
     (replyBytes reply == body && replyValue reply == FetchResult (Just "fixture") Nothing (Just []))
   checkNative model
   checkOrdinary model
+  mapM_ snd discoveryChecks
   putStrLn "Packaged consumer passed"
 
 checkNative :: Native.Model -> IO ()

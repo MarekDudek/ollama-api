@@ -6,24 +6,30 @@ module Ollama.Internal.NativeModels
   , ShowResult (..), ShowDescription (..), ShowDetails (..), ShowManifest (..)
   , ShowManifestsResult (..), ShowManifestDescription (..)
   , encodeShowInput, decodeShowResult
+  , DiscoveryField (..), TagDiscovery (..)
+  , ShowDiscoveryResult (..), ShowDiscoveryDescription (..), ShowDiscoveryManifest (..)
+  , DiscoveryThinking (..), ThinkingMode (..)
+  , decodeTagsDiscovery, decodeShowDiscovery
   ) where
 
-import Data.Aeson (Key, Object, Value, withObject, (.:), (.:?))
+import Data.Aeson (FromJSON (parseJSON), Key, Object, Value (Bool, Null, String), withObject, (.:), (.:?))
 import qualified Data.Aeson.Encoding as Encoding (encodingToLazyByteString, pair, pairs)
-import Data.Aeson.Types (Parser, parseJSON)
+import qualified Data.Aeson.KeyMap as KeyMap (lookup)
+import Data.Aeson.Types (Parser, parseMaybe)
 import qualified Data.ByteString.Lazy as LBS (ByteString)
 import Data.Char (isSpace)
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as Text (breakOnEnd, dropAround, isInfixOf, isSuffixOf, null, toLower)
+import Data.Word (Word64)
 import Ollama.GenerationFields (field, optional)
 import Ollama.JSON (CheckedObject, objectEncoding)
 import Ollama.Model (Model, modelText)
-import Ollama.Models (ModelDetails)
+import Ollama.Models (ModelDetails (..))
 import Ollama.Reply (FixedFields (..), ReplyDecoder, decodeReply, nonnegative)
 import qualified Ollama.Reply as Reply (optional)
 import Prelude
-  ( Bool (True), Eq, Maybe (Nothing), Show, elem, foldMap, mempty, not, pure, traverse
+  ( Bool (True), Eq, Maybe (Just, Nothing), Show, elem, fail, foldMap, mempty, not, otherwise, pure, traverse
   , ($), (&&), (.), (<>), (<$>), (<*>), (=<<), (==), (||)
   )
 
@@ -112,9 +118,12 @@ encodeShowInput input = Encoding.encodingToLazyByteString $ Encoding.pairs $
       AllManifests -> field "all_manifests" True
 
 decodeShowResult :: ShowInput -> ReplyDecoder ShowResult
-decodeShowResult input = case showSelection input of
-  AllManifests | not (hasCloudSource (showModel input)) -> decodeReply allManifestFields parseAllManifests
-  _ -> decodeReply (showDescriptionFields []) (\o -> ShowModel <$> parseShowDescription o)
+decodeShowResult input
+  | expectsManifestList input = decodeReply allManifestFields parseAllManifests
+  | otherwise = decodeReply (showDescriptionFields []) (\o -> ShowModel <$> parseShowDescription o)
+
+expectsManifestList :: ShowInput -> Bool
+expectsManifestList input = showSelection input == AllManifests && not (hasCloudSource (showModel input))
 
 -- The pinned handler clears all_manifests when proxying explicit cloud references.
 -- The server still validates the full reference and receives its original spelling.
@@ -180,3 +189,136 @@ parseManifest :: Value -> Parser ShowManifest
 parseManifest = withObject "manifest summary" $ \o -> ShowManifest
   <$> Reply.optional o "digest" <*> Reply.optional o "runner"
   <*> Reply.optional o "format" <*> Reply.optional o "selected"
+
+-- | State of an optional provider field whose validity matters independently.
+data DiscoveryField a
+  = DiscoveryUnknown
+    -- ^ The member is absent or JSON null.
+  | DiscoveryMalformed
+    -- ^ The non-null value failed the field's type check.
+  | DiscoveryPresent a
+    -- ^ The provider supplied a value of the expected type.
+  deriving (Eq, Show)
+
+-- | An inventory entry. Ordinary metadata is absent when missing, null or
+-- malformed. Names and other text retain their provider spelling.
+data TagDiscovery = TagDiscovery
+  { tagDiscoveryName :: Maybe Text
+  , tagDiscoveryModel :: Maybe Text
+  , tagDiscoverySize :: Maybe Word64
+  , tagDiscoveryDigest :: Maybe Text
+  , tagDiscoveryModifiedAt :: Maybe Text
+  , tagDiscoveryDetails :: Maybe ModelDetails
+  , tagDiscoveryRemoteModel :: DiscoveryField Text
+  , tagDiscoveryRemoteHost :: DiscoveryField Text
+  }
+  deriving (Eq, Show)
+
+-- | The Show projection follows the request's effective manifest selection.
+data ShowDiscoveryResult
+  = ShowDiscoveryModel ShowDiscoveryDescription
+  | ShowDiscoveryAllManifests [ShowDiscoveryManifest]
+  deriving (Eq, Show)
+
+-- | The selected model's catalogue facts. Capabilities are present only when
+-- the complete array consists of strings. Remote markers report wire types
+-- and leave backing classification to the caller.
+data ShowDiscoveryDescription = ShowDiscoveryDescription
+  { showDiscoveryDetails :: Maybe ModelDetails
+  , showDiscoveryRemoteModel :: DiscoveryField Text
+  , showDiscoveryRemoteHost :: DiscoveryField Text
+  , showDiscoveryCapabilities :: DiscoveryField [Text]
+  , showDiscoveryThinking :: DiscoveryField DiscoveryThinking
+  }
+  deriving (Eq, Show)
+
+-- | One entry in a local all-manifests response, in provider order.
+data ShowDiscoveryManifest = ShowDiscoveryManifest
+  { showDiscoveryRunner :: Maybe Text
+  , showDiscoveryDescription :: ShowDiscoveryDescription
+  }
+  deriving (Eq, Show)
+
+-- | The advertised thinking modes and default are checked independently.
+data DiscoveryThinking = DiscoveryThinking
+  { discoveryThinkingValues :: DiscoveryField [ThinkingMode]
+  , discoveryThinkingDefault :: DiscoveryField ThinkingMode
+  }
+  deriving (Eq, Show)
+
+-- | An advertised boolean toggle or a provider-defined named level.
+data ThinkingMode = ThinkingToggle Bool | ThinkingLevel Text
+  deriving (Eq, Show)
+
+decodeTagsDiscovery :: ReplyDecoder [TagDiscovery]
+decodeTagsDiscovery = decodeReply fields $ \o -> traverse parseTag =<< o .: "models"
+  where
+    fields = FixedFields [] [("models", FixedFields
+      ["name", "model", "size", "digest", "modified_at", "remote_model", "remote_host"]
+      [("details", discoveryDetailFields)])]
+    parseTag = withObject "inventory entry" $ \o -> pure TagDiscovery
+      { tagDiscoveryName = discoveryMetadata parseJSON o "name"
+      , tagDiscoveryModel = discoveryMetadata parseJSON o "model"
+      , tagDiscoverySize = discoveryMetadata parseJSON o "size"
+      , tagDiscoveryDigest = discoveryMetadata parseJSON o "digest"
+      , tagDiscoveryModifiedAt = discoveryMetadata parseJSON o "modified_at"
+      , tagDiscoveryDetails = discoveryMetadata parseDiscoveryDetails o "details"
+      , tagDiscoveryRemoteModel = discoveryField parseJSON o "remote_model"
+      , tagDiscoveryRemoteHost = discoveryField parseJSON o "remote_host"
+      }
+
+decodeShowDiscovery :: ShowInput -> ReplyDecoder ShowDiscoveryResult
+decodeShowDiscovery input
+  | expectsManifestList input = decodeReply (FixedFields [] [("manifests", fields ["runner"])]) $
+      \o -> ShowDiscoveryAllManifests <$> (traverse parseChild =<< o .: "manifests")
+  | otherwise = decodeReply (fields []) (pure . ShowDiscoveryModel . describe)
+  where
+    fields extra = FixedFields (extra <> ["remote_model", "remote_host", "capabilities"])
+      [("details", discoveryDetailFields), ("thinking", FixedFields ["values", "default"] [])]
+    parseChild = withObject "manifest description" $ \o ->
+      pure (ShowDiscoveryManifest (discoveryMetadata parseJSON o "runner") (describe o))
+    describe o = ShowDiscoveryDescription
+      { showDiscoveryDetails = discoveryMetadata parseDiscoveryDetails o "details"
+      , showDiscoveryRemoteModel = discoveryField parseJSON o "remote_model"
+      , showDiscoveryRemoteHost = discoveryField parseJSON o "remote_host"
+      , showDiscoveryCapabilities = discoveryField parseJSON o "capabilities"
+      , showDiscoveryThinking = discoveryField parseDiscoveryThinking o "thinking"
+      }
+
+discoveryDetailFields :: FixedFields
+discoveryDetailFields =
+  FixedFields ["parent_model", "format", "family", "families", "parameter_size", "quantization_level"] []
+
+parseDiscoveryDetails :: Value -> Parser ModelDetails
+parseDiscoveryDetails = withObject "model details" $ \o -> pure ModelDetails
+  { parentModel = discoveryMetadata parseJSON o "parent_model"
+  , modelFormat = discoveryMetadata parseJSON o "format"
+  , modelFamily = discoveryMetadata parseJSON o "family"
+  , modelFamilies = discoveryMetadata parseJSON o "families"
+  , parameterSize = discoveryMetadata parseJSON o "parameter_size"
+  , quantizationLevel = discoveryMetadata parseJSON o "quantization_level"
+  }
+
+parseDiscoveryThinking :: Value -> Parser DiscoveryThinking
+parseDiscoveryThinking = withObject "thinking" $ \o -> pure DiscoveryThinking
+  { discoveryThinkingValues = discoveryField parseJSON o "values"
+  , discoveryThinkingDefault = discoveryField parseJSON o "default"
+  }
+
+instance FromJSON ThinkingMode where
+  parseJSON (Bool value) = pure (ThinkingToggle value)
+  parseJSON (String value) = pure (ThinkingLevel value)
+  parseJSON _ = fail "expected a boolean or named thinking level"
+
+discoveryMetadata :: (Value -> Parser a) -> Object -> Key -> Maybe a
+discoveryMetadata parse o key = case discoveryField parse o key of
+  DiscoveryPresent value -> Just value
+  _ -> Nothing
+
+discoveryField :: (Value -> Parser a) -> Object -> Key -> DiscoveryField a
+discoveryField parse o key = case KeyMap.lookup key o of
+  Nothing -> DiscoveryUnknown
+  Just Null -> DiscoveryUnknown
+  Just value -> case parseMaybe parse value of
+    Just valid -> DiscoveryPresent valid
+    Nothing -> DiscoveryMalformed

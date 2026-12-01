@@ -33,7 +33,7 @@ allowedImports =
   [ ("Control.Monad", "unless when")
   , ("Data.Aeson",
       ".: .:! .:? .= Encoding FromJSON FromJSON.parseJSON Key Object ToJSON ToJSON.toEncoding \
-      \Value Value.Bool Value.Object Value.String eitherDecodeStrict' encode object toEncoding \
+      \Value Value.Bool Value.Null Value.Object Value.String eitherDecodeStrict' encode object toEncoding \
       \withArray withObject withText")
   , ("Data.Aeson.Decoding.ByteString", "bsToTokens")
   , ("Data.Aeson.Decoding.Tokens",
@@ -66,7 +66,7 @@ allowedImports =
       \ZonedTime.ZonedTime addDays diffUTCTime localTimeToUTC toGregorian utc utctDay utctDayTime zonedTimeToUTC")
   , ("Data.Time.Format.ISO8601",
       "calendarFormat iso8601ParseM localTimeFormat parseFormatExtension timeOfDayFormat withUTCDesignator zonedTimeFormat")
-  , ("Data.Word", "Word8")
+  , ("Data.Word", "Word8 Word64")
   , ("Network.URI", "URI URI.uriAuthority URI.uriScheme URIAuth URIAuth.uriRegName URIAuth.uriUserInfo parseURI")
   , ("Numeric.Natural", "Natural")
   , ("Ollama.Account",
@@ -88,8 +88,10 @@ allowedImports =
       "JSONEndpoint endpointContentType endpointMethod endpointPath endpointSuccessStatus getJSON postJSON")
   , ("Ollama.Internal.NativeInference", "decodeChat decodeGenerate encodeChat encodeGenerate")
   , ("Ollama.Internal.NativeModels",
-      "ShowDescription(..) ShowDetails(..) ShowInput(..) ShowManifest(..) ShowManifestDescription(..) \
-      \ShowManifestsResult(..) ShowResult(..) ShowSelection(..) decodeShowResult defaultShowInput encodeShowInput")
+      "DiscoveryField(..) DiscoveryThinking(..) ShowDescription(..) ShowDetails(..) \
+      \ShowDiscoveryDescription(..) ShowDiscoveryManifest(..) ShowDiscoveryResult(..) ShowInput(..) \
+      \ShowManifest(..) ShowManifestDescription(..) ShowManifestsResult(..) ShowResult(..) ShowSelection(..) \
+      \TagDiscovery(..) ThinkingMode(..) decodeShowDiscovery decodeShowResult decodeTagsDiscovery defaultShowInput encodeShowInput")
   , ("Ollama.JSON", "CheckedObject jsonSpace objectEncoding optionalField optionalValue validateObject")
   , ("Ollama.Model", "Model mkModel modelText")
   , ("Ollama.Models",
@@ -112,7 +114,7 @@ allowedImports =
       \chatInputFields embedRequestFields generateInputFields mediaItemFields modelText nonEmptyTextValue \
       \AvailableModel Balance CopyRequest CopyStatus CreateConfig DeleteRequest FetchRequest FetchResult Model \
       \Progress PullInput(..) PushInput(..) RequestIdentity(..) RunningModel SearchRequest SearchResult \
-      \ServerVersion ShowInput ShowResult SystemOneRequest SystemOneResponse Usage UsageQuery")
+      \ServerVersion ShowDiscoveryResult ShowInput ShowResult SystemOneRequest SystemOneResponse TagDiscovery Usage UsageQuery")
   , ("Ollama.Reply",
       "FixedFields(..) Reply ReplyDecoder WireTime decodeReply nonnegative optional parseWireTime \
       \replyBytes replyDocument replyFields replyValue utcTime")

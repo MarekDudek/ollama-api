@@ -27,6 +27,9 @@ module Ollama.Native.Contracts
   , ShowInput (..), ShowSelection (..), defaultShowInput
   , ShowResult (..), ShowDescription (..), ShowDetails (..), ShowManifest (..)
   , ShowManifestsResult (..), ShowManifestDescription (..)
+  , DiscoveryField (..), TagDiscovery (..)
+  , ShowDiscoveryResult (..), ShowDiscoveryDescription (..), ShowDiscoveryManifest (..)
+  , DiscoveryThinking (..), ThinkingMode (..)
   , CreateConfig, parseCreateConfig, PullInput (..), PushInput (..)
   , Progress, progressStatus, progressDigest, progressTotal, progressCompleted
   , CopyRequest (..), CopyStatus (..), DeleteRequest, mkDeleteRequest
@@ -55,8 +58,11 @@ import Ollama.BlobDigest (BlobDigest, BlobPresence (..), BlobUpload (..), blobDi
 import Ollama.Delete (DeleteRequest, mkDeleteRequest)
 import Ollama.GenerationFields (KeepAlive (..), Logprob (..), Logprobs (..), RequestFormat (..), TokenProbability (..))
 import Ollama.Internal.NativeModels
-  ( ShowDescription (..), ShowDetails (..), ShowInput (..), ShowManifest (..), ShowManifestDescription (..)
-  , ShowManifestsResult (..), ShowResult (..), ShowSelection (..), defaultShowInput
+  ( DiscoveryField (..), DiscoveryThinking (..)
+  , ShowDescription (..), ShowDetails (..), ShowInput (..), ShowManifest (..), ShowManifestDescription (..)
+  , ShowDiscoveryDescription (..), ShowDiscoveryManifest (..), ShowDiscoveryResult (..)
+  , ShowManifestsResult (..), ShowResult (..), ShowSelection (..), TagDiscovery (..), ThinkingMode (..)
+  , defaultShowInput
   )
 import Ollama.JSON (CheckedObject, validateObject)
 import Ollama.Model (Model, mkModel, modelText)
