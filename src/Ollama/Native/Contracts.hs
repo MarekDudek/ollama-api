@@ -24,6 +24,7 @@ module Ollama.Native.Contracts
   , EmbedOptions (..), defaultEmbedOptions, EmbedRequest, embedInput, embedRequestFields
   , Embeddings (..), EmbedMetrics (..)
   , AvailableModel (..), RunningModel (..), ModelDetails (..), ServerVersion (..)
+  , ServerReadiness (..), ServerStatus (..), CloudStatus (..)
   , ShowInput (..), ShowSelection (..), defaultShowInput
   , ShowResult (..), ShowDescription (..), ShowDetails (..), ShowManifest (..)
   , ShowManifestsResult (..), ShowManifestDescription (..)
@@ -97,6 +98,21 @@ data RequestIdentity
     -- ^ The caller supplies a bearer credential for direct cloud access.
   | PublicCloudCatalog
     -- ^ The direct cloud catalog is public.
+  deriving (Eq, Show)
+
+-- | Plain-text readiness message returned by the configured server's root GET.
+newtype ServerReadiness = ServerReadiness { readinessText :: Text }
+  deriving (Eq, Show)
+
+-- | Status reported by the configured server.
+newtype ServerStatus = ServerStatus { serverCloudStatus :: CloudStatus }
+  deriving (Eq, Show)
+
+-- | The configured server's cloud setting and its provider-supplied source.
+data CloudStatus = CloudStatus
+  { cloudDisabled :: Bool
+  , cloudSource :: Text
+  }
   deriving (Eq, Show)
 
 data PullInput = PullInput

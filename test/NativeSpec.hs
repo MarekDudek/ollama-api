@@ -471,6 +471,54 @@ main = hspec $ do
       interpretBody created " \r\n" `shouldBe` Left UnexpectedBody
       (const () <$> uploadResponse upload 404) `shouldBe` Left (UnexpectedStatus 404)
 
+  describe "prepared server readiness" $ do
+    forM_ [("/", prepareRootHead, "Ollama is running"),
+           ("/api/version", prepareVersionHead, "{\"version\":\"0.40.19\"}"),
+           ("/api/tags", prepareTagsHead, "{\"models\":[]}")]
+      $ \(path, operation, getBody) -> it ("requires zero delivered bytes for HEAD " <> Char8.unpack path) $ do
+        checkBodyless (singleRequest operation) "HEAD" ConfiguredServer ConfiguredByExecutor path ""
+        checkOnly200 operation
+        body <- right (singleResponse operation 200)
+        case body of
+          RequireEmpty () -> pure ()
+          _ -> expectationFailure "expected RequireEmpty"
+        interpretBody body "" `shouldBe` Right ()
+        forM_ [getBody, "{\"error\":\"unavailable\"}", " \r\n"] $ \raw ->
+          interpretBody body raw `shouldBe` Left UnexpectedBody
+
+    it "requires the exact upstream plain text for GET /" $ do
+      checkGet (singleRequest prepareRoot) ConfiguredServer ConfiguredByExecutor "/" ""
+      checkOnly200 prepareRoot
+      body <- right (singleResponse prepareRoot 200)
+      interpretBody body "Ollama is running" `shouldBe` Right (ServerReadiness "Ollama is running")
+      interpretBody body "" `shouldBe` Left MissingBody
+      forM_ ["Ollama is running\n", "\"Ollama is running\"", "{\"error\":\"unavailable\"}", " ", "\xff"] $ \raw ->
+        interpretBody body raw `shouldSatisfy` malformed
+
+    it "requires typed cloud status and retains the original response bytes" $ do
+      checkGet (singleRequest prepareStatus) ConfiguredServer ConfiguredByExecutor "/api/status" ""
+      checkOnly200 prepareStatus
+      body <- right (singleResponse prepareStatus 200)
+      let raw = " { \"cloud\":{\"disabled\":true,\"source\":\"env\",\"extra\":1},\"extra\":true } "
+      reply <- right (interpretBody body raw)
+      replyBytes reply `shouldBe` raw
+      let cloud = serverCloudStatus (replyValue reply)
+      (cloudDisabled cloud, cloudSource cloud) `shouldBe` (True, "env")
+      (fixedMember (replyFields reply) "cloud" >>= (\fields -> fixedMember fields "source"))
+        `shouldSatisfy` (/= Nothing)
+      fmap replyValue (interpretBody body "{\"cloud\":{\"disabled\":false,\"source\":\"\"}}")
+        `shouldBe` Right (ServerStatus (CloudStatus False ""))
+      interpretBody body "" `shouldBe` Left MissingBody
+      interpretBody body "{\"error\":\"unavailable\",\"cloud\":null}"
+        `shouldBe` Left (ProviderError "unavailable")
+      forM_ [" ", "{", "[]", "{}", "{\"cloud\":null}", "{\"cloud\":[]}",
+             "{\"cloud\":{\"source\":\"env\"}}", "{\"cloud\":{\"disabled\":true}}",
+             "{\"cloud\":{\"disabled\":\"true\",\"source\":\"env\"}}",
+             "{\"cloud\":{\"disabled\":false,\"source\":null}}",
+             "{\"cloud\":{\"disabled\":true,\"disabled\":false,\"source\":\"env\"}}",
+             "{\"error\":false,\"cloud\":{\"disabled\":false,\"source\":\"fixture\"}}"] $ \invalid ->
+        interpretBody body invalid `shouldSatisfy` malformed
+
   describe "prepared model discovery" $ do
     it "binds bodyless GETs to the catalog, process and version results" $ do
       let localTags = prepareTags ConfiguredServer
@@ -479,7 +527,10 @@ main = hspec $ do
       checkGet (singleRequest cloudTags) OllamaCloud PublicCloudCatalog "/api/tags" ""
       checkGet (singleRequest preparePS) ConfiguredServer ConfiguredByExecutor "/api/ps" ""
       checkGet (singleRequest prepareVersion) ConfiguredServer ConfiguredByExecutor "/api/version" ""
-      (const () <$> singleResponse localTags 201) `shouldBe` Left (UnexpectedStatus 201)
+      checkOnly200 localTags
+      checkOnly200 cloudTags
+      checkOnly200 prepareVersion
+      localTagsBody <- right (singleResponse localTags 200)
       tags <- right (singleResponse cloudTags 200)
       ps <- right (singleResponse preparePS 200)
       version <- right (singleResponse prepareVersion 200)
@@ -487,12 +538,17 @@ main = hspec $ do
       result <- right (interpretBody tags catalog)
       map availableName (replyValue result) `shouldBe` [Just "fixture"]
       replyBytes result `shouldBe` catalog
+      interpretBody localTagsBody catalog `shouldBe` Right result
+      forM_ [localTagsBody, tags] $ \tagsBody -> do
+        interpretBody tagsBody "" `shouldBe` Left MissingBody
+        interpretBody tagsBody "{}" `shouldSatisfy` malformed
       fmap (map runningContext . replyValue)
         (interpretBody ps "{\"models\":[{\"name\":\"fixture\",\"context_length\":2048}]}")
         `shouldBe` Right [Just 2048]
       fmap replyValue (interpretBody version "{\"version\":\"0.1.2\"}")
         `shouldBe` Right (ServerVersion "0.1.2")
       interpretBody version "" `shouldBe` Left MissingBody
+      interpretBody version "{\"version\":1}" `shouldSatisfy` malformed
 
     it "selects a runner and reads the model description with manifest summaries" $ do
       model <- fixtureModel
@@ -753,10 +809,18 @@ usageBucketFixture day =
     untilTime = if day == 8 then "2026-01-08T12:00:00Z" else midnight (day + 1)
 
 checkGet :: (RequestHead, BodyBytes) -> Destination -> RequestIdentity -> ByteString -> ByteString -> Expectation
-checkGet (request, body) destination identity path query =
+checkGet request = checkBodyless request "GET"
+
+checkBodyless :: (RequestHead, BodyBytes) -> ByteString -> Destination -> RequestIdentity
+  -> ByteString -> ByteString -> Expectation
+checkBodyless (request, body) method destination identity path query =
   (requestMethod request, requestPath request, requestQuery request, requestDestination request,
     requestIdentity request, requestContentType request, body)
-    `shouldBe` ("GET", path, query, destination, identity, Nothing, NoBody)
+    `shouldBe` (method, path, query, destination, identity, Nothing, NoBody)
+
+checkOnly200 :: PreparedSingle a -> Expectation
+checkOnly200 operation = forM_ [199, 201, 204, 299, 300, 401, 404, 500] $ \status ->
+  (const () <$> singleResponse operation status) `shouldBe` Left (UnexpectedStatus status)
 
 checkJSON :: (RequestHead, BodyBytes) -> Destination -> ByteString -> BodyBytes -> Expectation
 checkJSON (request, body) destination path bytes =
