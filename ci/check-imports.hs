@@ -45,7 +45,7 @@ allowedImports =
   , ("Data.Aeson.KeyMap",
       "KeyMap elems empty fromList insert keys lookup mapMaybe member null size toAscList toList traverseWithKey")
   , ("Data.Aeson.Types", "<?> JSONPathElement JSONPathElement.Key Pair Parser parseEither parseJSON parseMaybe")
-  , ("Data.ByteString", "ByteString concat copy drop dropEnd elemIndex empty length null take")
+  , ("Data.ByteString", "ByteString concat copy drop dropEnd elemIndex empty isPrefixOf length null take")
   , ("Data.ByteString.Base64", "decode encode")
   , ("Data.ByteString.Builder", "byteString")
   , ("Data.ByteString.Char8", "all dropWhile dropWhileEnd pack readInt64 takeWhile uncons")
@@ -59,7 +59,7 @@ allowedImports =
   , ("Data.Scientific", "Scientific base10Exponent coefficient toBoundedInteger toRealFloat")
   , ("Data.Text",
       "Text all append breakOn breakOnEnd drop dropAround filter isInfixOf isPrefixOf isSuffixOf length null \
-      \pack span strip stripPrefix stripSuffix take toCaseFold toLower unpack")
+      \pack span splitOn strip stripPrefix stripSuffix take toCaseFold toLower unpack")
   , ("Data.Text.Encoding", "decodeUtf8 decodeUtf8' encodeUtf8")
   , ("Data.Time",
       "LocalTime LocalTime.localTimeOfDay NominalDiffTime TimeOfDay TimeOfDay.todSec UTCTime ZonedTime \
@@ -115,7 +115,8 @@ allowedImports =
       \AvailableModel Balance CopyRequest CopyStatus CreateConfig DeleteRequest FetchRequest FetchResult Model \
       \Progress PullInput(..) PushInput(..) RequestIdentity(..) RunningModel SearchRequest SearchResult \
       \ServerVersion ShowDiscoveryResult ShowInput ShowResult SystemOneRequest SystemOneResponse TagDiscovery Usage UsageQuery \
-      \CloudStatus CloudStatus.CloudStatus ServerReadiness ServerReadiness.ServerReadiness ServerStatus ServerStatus.ServerStatus")
+      \CloudStatus CloudStatus.CloudStatus ServerReadiness ServerReadiness.ServerReadiness ServerStatus ServerStatus.ServerStatus \
+      \EncodedKeyError(..) ModelRecommendation(..) ModelRecommendations(..) RecommendationThinking(..) UserResponse(..)")
   , ("Ollama.Reply",
       "FixedFields(..) Reply ReplyDecoder WireTime decodeReply nonnegative optional parseWireTime \
       \replyBytes replyDocument replyFields replyValue utcTime")

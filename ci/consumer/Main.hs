@@ -51,6 +51,7 @@ main = do
     (replyBytes reply == body && replyValue reply == FetchResult (Just "fixture") Nothing (Just []))
   checkNative model
   checkReadiness
+  checkLocalServices
   checkOrdinary model
   mapM_ snd discoveryChecks
   putStrLn "Packaged consumer passed"
@@ -139,6 +140,56 @@ checkReadiness = do
         (Ops.requestMethod request == "HEAD" && Ops.requestPath request == path
           && Ops.requestIdentity request == Ops.ConfiguredByExecutor && requestBody == Ops.NoBody
           && Ops.interpretBody body "" == Right ())
+
+checkLocalServices :: IO ()
+checkLocalServices = do
+  let (accountHead, accountBytes) = Ops.singleRequest Ops.prepareMe
+  account <- readReply Ops.prepareMe
+    "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"email\":\"\",\"name\":\"fixture\",\"plan\":\"free\"}"
+  expect "local account request and typed identity"
+    (Ops.requestPath accountHead == "/api/me" && Ops.requestIdentity accountHead == Ops.SignedInServerAccount
+      && accountBytes == Ops.NoBody && Native.userName (replyValue account) == "fixture"
+      && Native.userPlan (replyValue account) == "free")
+  denied <- checked (Ops.singleResponse Ops.prepareMe 401)
+  expect "redacted account error"
+    (Ops.interpretBody denied "{\"error\":\"unauthorized\",\"signin_url\":\"https://example.test/?key=fixture\"}"
+      == Left (Native.ProviderError "local Ollama returned an error"))
+
+  alias <- checked (Ops.prepareDisconnect "fixture-0_key")
+  mapM_ (\(operation, method, path) -> do
+    let (request, requestBody) = Ops.singleRequest operation
+    body <- checked (Ops.singleResponse operation 200)
+    expect "local session request and JSON null reply"
+      (Ops.requestMethod request == method && Ops.requestPath request == path
+        && requestBody == Ops.NoBody && Ops.interpretBody body "null" == Right ()
+        && Ops.interpretBody body "" == Left Native.MissingBody))
+    [(Ops.prepareSignout, "POST", "/api/signout"), (alias, "DELETE", "/api/user/keys/fixture-0_key")]
+
+  search <- either fail pure (Native.mkSearchRequest "fixture" Nothing)
+  fetch <- either fail pure (Native.mkFetchRequest "https://example.test/page")
+  let localSearch = Ops.prepareWebSearchExperimental search
+      localFetch = Ops.prepareWebFetchExperimental fetch
+  mapM_ (\((request, bytes), path, directBytes) -> expect "local web proxy request"
+    (Ops.requestPath request == path && Ops.requestDestination request == Ops.ConfiguredServer
+      && Ops.requestIdentity request == Ops.SignedInServerAccount && bytes == directBytes))
+    [(Ops.singleRequest localSearch, "/api/experimental/web_search", snd (Ops.singleRequest (Ops.prepareWebSearch search))),
+     (Ops.singleRequest localFetch, "/api/experimental/web_fetch", snd (Ops.singleRequest (Ops.prepareWebFetch fetch)))]
+  found <- readReply localSearch "{\"results\":[{\"title\":\"Hit\",\"url\":\"https://example.test/page\",\"content\":\"Text\"}]}"
+  page <- readReply localFetch "{\"title\":\"Page\",\"content\":\"Text\"}"
+  expect "typed web proxy responses"
+    (replyValue found == [Native.SearchResult (Just "Hit") (Just "https://example.test/page") (Just "Text")]
+      && replyValue page == Native.FetchResult (Just "Page") (Just "Text") Nothing)
+  recs <- readReply Ops.prepareModelRecommendations
+    ("{\"recommendations\":[{\"model\":\"fixture\",\"description\":\"Fixture\",\"vram_bytes\":8589934592,"
+      <> "\"thinking\":{\"values\":[true],\"default\":true}}]}")
+  expect "typed recommendation child"
+    (Native.recommendations (replyValue recs) ==
+      [Native.ModelRecommendation "fixture" "Fixture" Nothing Nothing (Just 8589934592) Nothing
+        (Just (Native.RecommendationThinking (Just [Native.ThinkingToggle True]) (Just (Native.ThinkingToggle True))))])
+  where
+    readReply operation raw = do
+      body <- checked (Ops.singleResponse operation 200)
+      checked (Ops.interpretBody body raw)
 
 checkOrdinary :: Native.Model -> IO ()
 checkOrdinary model = do

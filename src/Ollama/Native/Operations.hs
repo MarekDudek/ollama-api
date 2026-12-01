@@ -22,20 +22,24 @@ module Ollama.Native.Operations
   , prepareCreate, prepareCreateStream, preparePull, preparePullStream, preparePush, preparePushStream
   , prepareCopy, prepareDelete
   , prepareSystemOne, prepareUsage, prepareBalance, prepareWebSearch, prepareWebFetch
+  , prepareMe, prepareSignout, prepareDisconnect
+  , prepareWebSearchExperimental, prepareWebFetchExperimental, prepareModelRecommendations
   ) where
 
-import Data.Aeson (Key, Object, withObject, (.:))
+import Data.Aeson (Key, Object, Value (Null, Object, String), withObject, (.:))
 import qualified Data.Aeson as Aeson (toEncoding)
 import qualified Data.Aeson.Encoding as Encoding (Encoding, encodingToLazyByteString, list, pair, pairs)
-import qualified Data.Aeson.KeyMap as KeyMap (member)
-import Data.Aeson.Types (Parser, parseEither)
+import qualified Data.Aeson.KeyMap as KeyMap (lookup, member)
+import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS (drop, null)
+import qualified Data.ByteString as BS (drop, isPrefixOf, null)
 import qualified Data.ByteString.Base64 as Base64 (encode)
 import qualified Data.ByteString.Lazy as LBS (ByteString)
+import Data.Char (isHexDigit)
 import qualified Data.List.NonEmpty as NonEmpty (length, toList)
 import Data.Text (Text)
-import Data.Text.Encoding (decodeUtf8)
+import qualified Data.Text as Text (all, length, null, splitOn, strip)
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import qualified Ollama.Account as Account (balanceEndpoint, decodeBalance, decodeUsage, encodeUsageQuery, usageEndpoint)
 import Ollama.BlobDigest
   ( blobCheckMethod, blobContentType, blobPath, blobPresenceStatuses, blobUploadMethod, blobUploadStatuses )
@@ -43,7 +47,7 @@ import qualified Ollama.Delete as Delete (deleteContentType, deleteMethod, delet
 import Ollama.GenerationFields (field, keepAliveField, optional, optionsField)
 import Ollama.Internal.ExactJSON (decodeExact)
 import Ollama.Internal.JSONEndpoint
-  ( JSONEndpoint, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus, getJSON )
+  ( JSONEndpoint, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus, getJSON, postJSON )
 import Ollama.Internal.NativeInference (decodeChat, decodeGenerate, encodeChat, encodeGenerate)
 import Ollama.Internal.NativeModels (decodeShowDiscovery, decodeShowResult, decodeTagsDiscovery, encodeShowInput)
 import qualified Ollama.Models as Models (decodeModels, decodeRunning, modelsEndpoint, runningEndpoint, showEndpoint)
@@ -55,14 +59,16 @@ import Ollama.Native.Contracts
   ( AvailableModel, Balance, BlobDigest, BlobPresence, BlobUpload, ChatFinal (..), ChatInput, ChatOptions (..), ChatPart
   , CloudStatus (CloudStatus)
   , CopyRequest, CopyStatus, CreateConfig, DeleteRequest
-  , Destination (..), EmbedInput (..), EmbedItem (..), EmbedMetrics (..), EmbedOptions (..), EmbedRequest
+  , Destination (..), EmbedInput (..), EmbedItem (..), EmbedMetrics (..), EmbedOptions (..), EmbedRequest, EncodedKeyError (..)
   , EmbedTarget (..), Embeddings (..), GenerateFinal (..), GenerateInput, GenerateOptions (..)
   , GeneratePart, InferenceOptions (inferenceLogprobs), InputError (..), MediaItem, Metrics
   , FetchRequest, FetchResult, Model, Progress, ProtocolError (..), PullInput (..), PushInput (..)
+  , ModelRecommendation (..), ModelRecommendations (..), RecommendationThinking (..)
   , Reply, RequestIdentity (..), RunningModel, SearchRequest, SearchResult, ServerVersion
   , ServerReadiness (ServerReadiness), ServerStatus (ServerStatus)
   , ShowDiscoveryResult, ShowInput, ShowResult
   , SystemOneRequest, SystemOneResponse, TagDiscovery, TextInputs (..), UnexpectedStatus (..), Usage, UsageQuery
+  , UserResponse (..)
   , chatInputFields, embedRequestFields, generateInputFields, mediaItemFields, modelText, nonEmptyTextValue
   )
 import qualified Ollama.Reply as Reply (FixedFields (..), ReplyDecoder, decodeReply, nonnegative, optional, replyValue)
@@ -70,8 +76,8 @@ import qualified Ollama.SystemOne as SystemOne (decodeSystemOneResponse, encodeS
 import qualified Ollama.Web as Web (decodeFetch, decodeSearch, encodeFetch, encodeSearch, fetchEndpoint, searchEndpoint)
 import Prelude
   ( Bool (False, True), Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
-  , any, fail, fmap, foldMap, length, lookup, maybe, null, otherwise, pure, traverse
-  , ($), (.), (/=), (==), (+), (<>), (<$), (<$>), (<*>), (=<<), (>>=), (||)
+  , all, any, elem, fail, fmap, foldMap, length, lookup, map, maybe, not, null, otherwise, pure, traverse
+  , ($), (.), (/=), (==), (<=), (+), (<>), (<$), (<$>), (<*>), (=<<), (>>=), (&&), (||)
   )
 
 -- | Request metadata. The path is origin-relative and the query is encoded
@@ -99,12 +105,17 @@ requestContentType (RequestHead _ _ _ _ media) = media
 requestIdentity :: RequestHead -> RequestIdentity
 requestIdentity (RequestHead destination _ path _ _) = case destination of
   ConfiguredServer
-    | path == endpointPath Account.usageEndpoint || path == endpointPath Account.balanceEndpoint ->
+    | path `elem` signedInPaths || keyPathPrefix `BS.isPrefixOf` path ->
         SignedInServerAccount
     | otherwise -> ConfiguredByExecutor
   OllamaCloud
     | path == endpointPath Models.modelsEndpoint -> PublicCloudCatalog
     | otherwise -> DirectCloudBearer
+  where
+    signedInPaths =
+      [ endpointPath Account.usageEndpoint, endpointPath Account.balanceEndpoint
+      , mePath, signoutPath, endpointPath webSearchExperimentalEndpoint, endpointPath webFetchExperimentalEndpoint
+      ]
 
 -- | An absent request body or the exact prepared JSON bytes.
 data BodyBytes = NoBody | JSONBytes LBS.ByteString
@@ -488,6 +499,118 @@ prepareWebSearch request = prepareJSON OllamaCloud Web.searchEndpoint (Web.encod
 prepareWebFetch :: FetchRequest -> PreparedSingle (Reply FetchResult)
 prepareWebFetch request = prepareJSON OllamaCloud Web.fetchEndpoint (Web.encodeFetch request)
   (RequiredBody (providerResult Web.decodeFetch))
+
+mePath, signoutPath, keyPathPrefix :: ByteString
+mePath = "/api/me"
+signoutPath = "/api/signout"
+keyPathPrefix = "/api/user/keys/"
+
+-- | Look up the configured server's signed-in account. The request has no body.
+prepareMe :: PreparedSingle (Reply UserResponse)
+prepareMe = localSingle "POST" mePath NoBody (localResult decodeUser) [401, 500, 503]
+  where
+    decodeUser = Reply.decodeReply (Reply.FixedFields keys []) $ \fields -> do
+      accountId <- fields .: "id"
+      name <- fields .: "name"
+      plan <- fields .: "plan"
+      let parts = Text.splitOn "-" accountId
+          uuid = map Text.length parts == [8, 4, 4, 4, 12] && all (Text.all isHexDigit) parts
+      if uuid && not (Text.null name || Text.null (Text.strip plan))
+        then UserResponse accountId <$> fields .: "email" <*> pure name
+          <*> Reply.optional fields "bio" <*> Reply.optional fields "avatarurl"
+          <*> Reply.optional fields "firstname" <*> Reply.optional fields "lastname" <*> pure plan
+        else fail "invalid account identity"
+    keys = ["id", "email", "name", "bio", "avatarurl", "firstname", "lastname", "plan"]
+
+-- | Prepare local signout. The pinned server returns HTTP 200 with JSON null.
+prepareSignout :: PreparedSingle ()
+prepareSignout = prepareSession "POST" signoutPath
+
+-- | Prepare the deprecated DELETE alias for local signout. The server
+-- ignores this path segment and signs out its own account. The caller supplies
+-- the segment in unpadded base64url spelling and it is used verbatim.
+prepareDisconnect :: Text -> Either EncodedKeyError (PreparedSingle ())
+prepareDisconnect key
+  | Text.null key || not (Text.all base64url key) = Left InvalidEncodedKey
+  | otherwise = Right (prepareSession "DELETE" (keyPathPrefix <> encodeUtf8 key))
+  where
+    base64url c = ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') || ('0' <= c && c <= '9')
+      || c == '-' || c == '_'
+
+prepareSession :: ByteString -> ByteString -> PreparedSingle ()
+prepareSession method path = localSingle method path NoBody decodeSession [401, 500]
+  where
+    decodeSession bytes = case decodeExact bytes of
+      Right Null -> Right ()
+      document -> localErrorEnvelope document
+
+webSearchExperimentalEndpoint, webFetchExperimentalEndpoint :: JSONEndpoint
+webSearchExperimentalEndpoint = postJSON "/api/experimental/web_search"
+webFetchExperimentalEndpoint = postJSON "/api/experimental/web_fetch"
+
+-- | Search via the configured server's signed-in account. The JSON payload
+-- uses the same codec as 'prepareWebSearch'.
+prepareWebSearchExperimental :: SearchRequest -> PreparedSingle (Reply [SearchResult])
+prepareWebSearchExperimental request = prepareExperimentalWeb webSearchExperimentalEndpoint
+  (Web.encodeSearch request) Web.decodeSearch
+
+-- | Fetch via the configured server's signed-in account. The JSON payload
+-- uses the same codec as 'prepareWebFetch'.
+prepareWebFetchExperimental :: FetchRequest -> PreparedSingle (Reply FetchResult)
+prepareWebFetchExperimental request = prepareExperimentalWeb webFetchExperimentalEndpoint
+  (Web.encodeFetch request) Web.decodeFetch
+
+prepareExperimentalWeb :: JSONEndpoint -> LBS.ByteString -> Reply.ReplyDecoder a -> PreparedSingle (Reply a)
+prepareExperimentalWeb endpoint body decode =
+  localSingle (endpointMethod endpoint) (endpointPath endpoint) (JSONBytes body)
+    (localResult decode) [400, 401, 403, 429, 500, 502]
+
+-- | Read the configured server's cached or default recommendations. The
+-- local handler sends an ordered list under @recommendations@.
+prepareModelRecommendations :: PreparedSingle (Reply ModelRecommendations)
+prepareModelRecommendations = prepareGet ConfiguredServer (getJSON "/api/experimental/model-recommendations")
+  "" (localResult decodeRecommendations)
+  where
+    decodeRecommendations = Reply.decodeReply fields $ \body ->
+      ModelRecommendations <$> (traverse parseRecommendation =<< body .: "recommendations")
+    parseRecommendation = withObject "model recommendation" $ \entry ->
+      ModelRecommendation <$> entry .: "model" <*> entry .: "description"
+        <*> Reply.optional entry "context_length" <*> Reply.optional entry "max_output_tokens"
+        <*> Reply.optional entry "vram_bytes" <*> Reply.optional entry "required_plan"
+        <*> pure (KeyMap.lookup "thinking" entry >>= parseMaybe (withObject "recommendation thinking" parseThinking))
+    parseThinking entry = RecommendationThinking <$> entry .: "values" <*> entry .: "default"
+    fields = Reply.FixedFields [] [("recommendations", Reply.FixedFields
+      ["model", "description", "context_length", "max_output_tokens", "vram_bytes", "required_plan"]
+      [("thinking", Reply.FixedFields ["values", "default"] [])])]
+
+localSingle :: ByteString -> ByteString -> BodyBytes -> (ByteString -> Either ProtocolError a)
+  -> [Int] -> PreparedSingle a
+localSingle method path body decode failures =
+  PreparedSingle (RequestHead ConfiguredServer method path "" contentType) body
+    ((200, RequiredBody decode) : map (\status -> (status, errorBody)) failures)
+  where
+    contentType = case body of
+      NoBody -> Nothing
+      JSONBytes _ -> Just "application/json"
+    errorBody = RequiredBody (localErrorEnvelope . decodeExact)
+
+localResult :: Reply.ReplyDecoder a -> ByteString -> Either ProtocolError (Reply a)
+localResult decode bytes = case decode bytes of
+  Left _ -> malformedLocalResponse
+  Right (Left _) -> redactedLocalError
+  Right (Right reply) -> Right reply
+
+localErrorEnvelope :: Either String Value -> Either ProtocolError a
+localErrorEnvelope document = case document of
+  Right (Object fields) | Just (String _) <- KeyMap.lookup "error" fields -> redactedLocalError
+  _ -> malformedLocalResponse
+
+redactedLocalError :: Either ProtocolError a
+redactedLocalError = Left (ProviderError "local Ollama returned an error")
+
+-- A JSON diagnostic can quote wire keys, even when the response is malformed.
+malformedLocalResponse :: Either ProtocolError a
+malformedLocalResponse = Left (MalformedResponse "invalid local Ollama response")
 
 prepareGet :: Destination -> JSONEndpoint -> ByteString
   -> (ByteString -> Either ProtocolError a) -> PreparedSingle a

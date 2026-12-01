@@ -40,6 +40,8 @@ module Ollama.Native.Contracts
   , UsageQuery (..), UsageRange (..), UsageScope (..), Usage (..)
   , UsageMetrics (..), UsageSummary (..), UsageBucket (..)
   , Balance (..), Included (..), Period (..), LegacyLimit (..)
+  , EncodedKeyError (..)
+  , UserResponse (..), ModelRecommendations (..), ModelRecommendation (..), RecommendationThinking (..)
   , SearchRequest, SearchResult (..), FetchRequest, FetchResult (..), mkSearchRequest, mkFetchRequest
   , RequestIdentity (..)
   ) where
@@ -115,6 +117,45 @@ data CloudStatus = CloudStatus
   }
   deriving (Eq, Show)
 
+-- | Account reported by @POST /api/me@. The pinned server supplies @free@
+-- when the upstream account has no plan. The ID is UUID text.
+data UserResponse = UserResponse
+  { userId :: Text
+  , userEmail :: Text
+  , userName :: Text
+  , userBio :: Maybe Text
+  , userAvatarUrl :: Maybe Text
+  , userFirstName :: Maybe Text
+  , userLastName :: Maybe Text
+  , userPlan :: Text
+  }
+  deriving (Eq, Show)
+
+-- | Ordered recommendations served from the configured server's defaults or cache.
+newtype ModelRecommendations = ModelRecommendations { recommendations :: [ModelRecommendation] }
+  deriving (Eq, Show)
+
+-- | One recommendation with optional resource, access and thinking metadata.
+data ModelRecommendation = ModelRecommendation
+  { recommendedModel :: Text
+  , recommendationDescription :: Text
+  , recommendationContextLength :: Maybe Int64
+  , recommendationMaxOutputTokens :: Maybe Int64
+  , recommendationVRAMBytes :: Maybe Int64
+  , recommendationRequiredPlan :: Maybe Text
+    -- | 'Nothing' when the descriptor is absent or contains unsupported metadata.
+  , recommendationThinking :: Maybe RecommendationThinking
+  }
+  deriving (Eq, Show)
+
+-- | Advertised boolean and named thinking choices. The cache can carry
+-- null members when upstream metadata is incomplete.
+data RecommendationThinking = RecommendationThinking
+  { recommendationThinkingValues :: Maybe [ThinkingMode]
+  , recommendationThinkingDefault :: Maybe ThinkingMode
+  }
+  deriving (Eq, Show)
+
 data PullInput = PullInput
   { pullModel :: Model
   , pullRunner :: Maybe NonEmptyText
@@ -131,6 +172,10 @@ data InputError
   = EmptyMediaItem
   | NonPositiveDimensions Int64
   | UnsupportedEmbedInput EmbedTarget
+  deriving (Eq, Show)
+
+-- | Expected a nonempty path segment using the unpadded base64url alphabet.
+data EncodedKeyError = InvalidEncodedKey
   deriving (Eq, Show)
 
 -- | Body-rule, provider and decoding failures after status selection.
