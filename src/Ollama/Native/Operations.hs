@@ -28,21 +28,22 @@ module Ollama.Native.Operations
   , prepareWebSearchExperimental, prepareWebFetchExperimental, prepareModelRecommendations
   ) where
 
-import Data.Aeson (Key, Object, Value (Null, Object, String), withObject, (.:))
+import Data.Aeson (Key, Object, Value (Null, Object, String), withObject, (.:), (.:?))
 import qualified Data.Aeson as Aeson (toEncoding)
 import Data.Aeson.Decoding.ByteString (bsToTokens)
 import Data.Aeson.Decoding.Tokens
   ( Number (NumDecimal, NumInteger, NumScientific), TkArray (TkArrayEnd, TkItem)
-  , Tokens (TkArrayOpen, TkNumber, TkText)
+  , Tokens (TkArrayOpen, TkNumber, TkRecordOpen, TkText)
   )
-import qualified Data.Aeson.Encoding as Encoding (Encoding, encodingToLazyByteString, list, pair, pairs)
+import qualified Data.Aeson.Encoding as Encoding (Encoding, encodingToLazyByteString, list, pair, pairs, unsafeToEncoding)
 import qualified Data.Aeson.KeyMap as KeyMap (lookup, member)
 import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS (drop, isPrefixOf, null)
+import qualified Data.ByteString as BS (drop, isPrefixOf, length, null, take)
 import qualified Data.ByteString.Base64 as Base64 (encode)
-import qualified Data.ByteString.Char8 as Char8 (dropWhile)
-import qualified Data.ByteString.Lazy as LBS (ByteString)
+import qualified Data.ByteString.Builder as Builder (byteString)
+import qualified Data.ByteString.Char8 as Char8 (dropWhile, dropWhileEnd, uncons)
+import qualified Data.ByteString.Lazy as LBS (ByteString, toStrict)
 import Data.Char (isHexDigit)
 import Data.Int (Int64)
 import qualified Data.List.NonEmpty as NonEmpty (length, toList)
@@ -50,7 +51,10 @@ import Data.Scientific (toRealFloat)
 import Data.Text (Text)
 import qualified Data.Text as Text (all, length, null, splitOn, strip)
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
-import qualified Ollama.Account as Account (balanceEndpoint, decodeBalance, decodeUsage, encodeUsageQuery, usageEndpoint)
+import qualified Ollama.Account as Account
+  ( Usage (..), UsageBucket (..), UsageMetrics (..), UsageSummary (..)
+  , balanceEndpoint, decodeBalance, decodeUsage, encodeUsageQuery, usageEndpoint
+  )
 import Ollama.BlobDigest
   ( blobCheckMethod, blobContentType, blobPath, blobPresenceStatuses, blobUploadMethod, blobUploadStatuses )
 import qualified Ollama.Delete as Delete (deleteContentType, deleteMethod, deletePath, deleteSuccessStatus, encodeDeleteRequest)
@@ -89,14 +93,15 @@ import Ollama.Native.Contracts
   , chatInputFields, defaultInferenceControls, embedRequestFields, generateInputFields
   , mediaItemFields, modelText, nonEmptyTextValue
   )
-import qualified Ollama.Reply as Reply (FixedFields (..), ReplyDecoder, decodeReply, nonnegative, optional, replyValue)
+import qualified Ollama.Reply as Reply
+  ( FixedFields (..), ReplyDecoder, decodeReply, nonnegative, optional, replyFields, replyValue )
 import qualified Ollama.SystemOne as SystemOne (decodeSystemOneResponse, encodeSystemOneRequest, systemOneEndpoint)
 import qualified Ollama.Web as Web (decodeFetch, decodeSearch, encodeFetch, encodeSearch, fetchEndpoint, searchEndpoint)
 import Prelude
   ( Bool (False, True), Double, Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
   , all, any, either, elem, fail, fmap, foldMap, fromInteger, isInfinite, length, lookup, map, maybe, mempty, not, null
-  , otherwise, pure, reverse, traverse
-  , ($), (.), (/=), (==), (<=), (+), (<>), (<$), (<$>), (<*>), (=<<), (>>=), (&&), (||)
+  , otherwise, pure, reverse, snd, traverse
+  , ($), (.), (/=), (==), (<=), (>=), (+), (-), (<>), (<$), (<$>), (<*>), (=<<), (>>=), (&&), (||)
   )
 
 -- | Request metadata. The path is origin-relative and the query is encoded
@@ -666,10 +671,93 @@ prepareNativeSystemOne runner request = prepareJSON ConfiguredServer SystemOne.s
 
 prepareUsage :: Destination -> UsageQuery -> PreparedSingle (Reply Usage)
 prepareUsage destination query = prepareGet destination Account.usageEndpoint encodedQuery
-  (providerResult (Account.decodeUsage query))
+  (providerResult (decodePreparedUsage query))
   where
     -- The legacy encoder always includes '?'. The executor view excludes it.
     encodedQuery = BS.drop 1 (Account.encodeUsageQuery query)
+
+decodePreparedUsage :: UsageQuery -> Reply.ReplyDecoder Usage
+decodePreparedUsage query bytes = do
+  decoded <- case Account.decodeUsage query bytes of
+    Left problem -> retryWithOmittedNulls problem
+    result -> result
+  traverse validateCounts decoded
+  where
+    validateCounts reply =
+      let usage = Reply.replyValue reply
+          summaries = Account.usageTotals usage : [summary | Account.UsageBucket _ _ _ summary <- Account.usageBuckets usage]
+      in if all validSummary summaries then Right reply else Left "usage token counts must be nonnegative"
+    validSummary (Account.UsageSummary metrics groups remainder) =
+      validCounts metrics && all (all (validCounts . snd)) groups && all validCounts remainder
+    validCounts (Account.UsageMetrics _ _ input cached output) = all (all (>= 0)) [input, cached, output]
+
+    -- The frozen account decoder requires optional metrics to be omitted.
+    -- Retry with only null metric members removed, and retain the original
+    -- bytes and document in the prepared Reply.
+    retryWithOmittedNulls problem = do
+      _ <- decodeExact bytes
+      normalized <- omitNullUsageMetrics bytes
+      if normalized == bytes then Left problem else do
+        decoded <- Account.decodeUsage query normalized
+        case decoded of
+          Left message -> pure (Left message)
+          Right reply -> Reply.decodeReply (Reply.replyFields reply) (\_ -> pure (Reply.replyValue reply)) bytes
+
+-- Rewrite containers in a checked usage document while copying retained
+-- values verbatim so the retry has the same numeric syntax and limits.
+omitNullUsageMetrics :: ByteString -> Either String ByteString
+omitNullUsageMetrics bytes =
+  LBS.toStrict . Encoding.encodingToLazyByteString . Encoding.unsafeToEncoding
+    <$> editObject usage (skipSpace bytes)
+  where
+    usage "totals" = fmap Just . editObject summary
+    usage "buckets" = fmap Just . editArray (editObject summary)
+    usage _ = retain
+    summary "groups" = fmap Just . editArray (editObject metric)
+    summary "remainder" = fmap Just . editObject metric
+    summary key = metric key
+    metric key raw
+      | key `elem` ["usage_usd", "input_tokens", "cached_input_tokens", "output_tokens"]
+      , Char8.dropWhileEnd jsonSpace raw == "null" = pure Nothing
+      | otherwise = retain raw
+    retain = pure . Just . Builder.byteString
+
+    editObject edit raw = case bsToTokens raw of
+      TkRecordOpen _ -> surround "{" "}" '}' (member edit) raw
+      _ -> pure (Builder.byteString raw)
+    editArray edit raw = case bsToTokens raw of
+      TkArrayOpen _ -> surround "[" "]" ']' (item edit) raw
+      _ -> pure (Builder.byteString raw)
+    member edit input = case bsToTokens input of
+      TkText key afterKey -> do
+        let start = skipSpace (BS.drop 1 (skipSpace afterKey))
+        (raw, rest) <- valueBytes start
+        replacement <- edit key raw
+        pure ((Builder.byteString (prefix input start) <>) <$> replacement, rest)
+      _ -> Left "expected a usage object member"
+    item edit input = do
+      (raw, rest) <- valueBytes input
+      result <- edit raw
+      pure (Just result, rest)
+    surround open close delimiter readItem raw =
+      (\items -> open <> commaSeparated items <> close) <$> collect [] (skipSpace (BS.drop 1 raw))
+      where
+        collect items input = case Char8.uncons input of
+          Just (end, _) | end == delimiter -> Right (reverse items)
+          _ -> do
+            (result, rest) <- readItem input
+            let nextItems = maybe items (: items) result
+            case Char8.uncons (skipSpace rest) of
+              Just (',', next) -> collect nextItems (skipSpace next)
+              Just (end, _) | end == delimiter -> Right (reverse nextItems)
+              _ -> Left "expected a usage container delimiter"
+    commaSeparated [] = mempty
+    commaSeparated (first : rest) = first <> foldMap ("," <>) rest
+    valueBytes start = do
+      rest <- checkStructure (bsToTokens start)
+      pure (prefix start rest, rest)
+    prefix start suffix = BS.take (BS.length start - BS.length suffix) start
+    skipSpace = Char8.dropWhile jsonSpace
 
 prepareBalance :: Destination -> PreparedSingle (Reply Balance)
 prepareBalance destination =
@@ -758,9 +846,10 @@ prepareModelRecommendations = prepareGet ConfiguredServer (getJSON "/api/experim
       ModelRecommendations <$> (traverse parseRecommendation =<< body .: "recommendations")
     parseRecommendation = withObject "model recommendation" $ \entry ->
       ModelRecommendation <$> entry .: "model" <*> entry .: "description"
-        <*> Reply.optional entry "context_length" <*> Reply.optional entry "max_output_tokens"
-        <*> Reply.optional entry "vram_bytes" <*> Reply.optional entry "required_plan"
+        <*> estimate entry "context_length" <*> estimate entry "max_output_tokens"
+        <*> estimate entry "vram_bytes" <*> Reply.optional entry "required_plan"
         <*> pure (KeyMap.lookup "thinking" entry >>= parseMaybe (withObject "recommendation thinking" parseThinking))
+    estimate entry key = traverse Reply.nonnegative =<< entry .:? key
     parseThinking entry = RecommendationThinking <$> entry .: "values" <*> entry .: "default"
     fields = Reply.FixedFields [] [("recommendations", Reply.FixedFields
       ["model", "description", "context_length", "max_output_tokens", "vram_bytes", "required_plan"]

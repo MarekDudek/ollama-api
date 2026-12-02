@@ -12,7 +12,7 @@ import Data.Aeson.Decoding.ByteString (bsToTokens)
 import Data.Aeson.Decoding.Tokens (Tokens (TkText))
 import qualified Data.Aeson.Encoding as Encoding (encodingToLazyByteString, pairs, unsafeToEncoding)
 import qualified Data.Aeson.Key as Key (fromText, toText)
-import qualified Data.Aeson.KeyMap as KeyMap (KeyMap, fromList, keys, lookup, member, null, size, toAscList)
+import qualified Data.Aeson.KeyMap as KeyMap (KeyMap, fromList, keys, lookup, member, null, size)
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS (drop, dropEnd, length, take)
@@ -35,7 +35,7 @@ import Ollama.SystemOne
   )
 import Prelude
   ( Bool, Char, Either (Left, Right), Eq, Maybe (Just, Nothing), Ordering (LT)
-  , Show, String, abs, all, any, compare, elem, fail, foldl', fromInteger, length, max, maybe, not, otherwise
+  , Show, String, abs, all, any, compare, elem, fail, foldl', fromInteger, length, lookup, max, maybe, not, otherwise
   , pure, reverse, show, toInteger, traverse
   , (.), (&&), (||), (==), (/=), (<), (>), (<=), (>=), (+), (-), (*), (^), (<>), (<$>), (<*>), (=<<), (>>=)
   )
@@ -121,11 +121,17 @@ bindRequest :: Maybe (KeyMap.KeyMap AnswerBinding) -> LBS.ByteString -> NativeSy
 bindRequest parsed wire = NativeSystemOneRequest wire binding
   where
     binding = do
-      (rawQuestions, names) <- requestQuestions (LBS.toStrict wire)
+      rawQuestions <- memberBytes "questions" (LBS.toStrict wire)
+      entries <- orderedMembers rawQuestions
       definitions <- maybe (legacyDefinitions rawQuestions) Right parsed
-      let definition name = maybe (Left "missing System One question definition") (Right . (,) name)
-            (KeyMap.lookup name definitions)
-      traverse definition names
+      traverse (bindQuestion definitions) entries
+    bindQuestion definitions (name, raw) = case KeyMap.lookup name definitions of
+      Nothing -> Left "missing System One question definition"
+      Just (ChoiceBinding _) -> do
+        criteria <- memberBytes "criteria" raw
+        alternatives <- orderedMembers criteria
+        pure (name, ChoiceBinding [key | (key, _) <- alternatives])
+      Just question -> pure (name, question)
     legacyDefinitions raw = do
       questions <- parseQuestions raw
       pure (KeyMap.fromList [(Key.fromText name, answerBinding question) | (name, question) <- questionDefinitions questions])
@@ -134,32 +140,45 @@ bindRequest parsed wire = NativeSystemOneRequest wire binding
       NoulQuestion {} -> NoulBinding
       ScoreQuestion _ criteria -> ScoreBinding [String label | label <- criteria]
 
--- Both request builders supply checked JSON. Read the ordered keys from the
--- encoded request because an Aeson KeyMap loses their submitted order.
-requestQuestions :: ByteString -> Either String (ByteString, [Key])
-requestQuestions bytes = findQuestions (BS.drop 1 bytes)
+-- Stop at the requested member. In particular, reply binding doesn't need
+-- to tokenize the images array that follows questions in the encoded request.
+memberBytes :: Key -> ByteString -> Either String ByteString
+memberBytes key = findMember . afterDelimiter
   where
-    skipSpace = Char8.dropWhile jsonSpace
-    afterDelimiter = skipSpace . BS.drop 1 . skipSpace
-    afterValue = checkStructure . bsToTokens . afterDelimiter
-
-    findQuestions members = case bsToTokens members of
-      TkText "questions" afterKey -> do
-        let start = afterDelimiter afterKey
-        (names, rest) <- collect [] (afterDelimiter start)
-        pure (BS.take (BS.length start - BS.length rest) start, names)
-      TkText _ afterKey -> findQuestions . afterDelimiter =<< afterValue afterKey
-      _ -> Left "expected a System One questions object"
-
-    collect names members = case bsToTokens members of
+    findMember members = case bsToTokens members of
       TkText name afterKey -> do
-        rest <- afterValue afterKey
-        let nextNames = Key.fromText name : names
-        case Char8.uncons (skipSpace rest) of
-          Just (',', next) -> collect nextNames next
-          Just ('}', remaining) -> Right (reverse nextNames, remaining)
-          _ -> Left "invalid System One questions object"
-      _ -> Left "invalid System One questions object"
+        (value, rest) <- readMemberValue afterKey
+        if Key.fromText name == key
+          then Right value
+          else case Char8.uncons rest of
+            Just (',', next) -> findMember (Char8.dropWhile jsonSpace next)
+            _ -> missing
+      _ -> missing
+    missing = Left "missing System One request member"
+
+-- Both builders supply checked JSON. Read question and alternative keys
+-- directly from the encoded objects to recover their submitted order.
+orderedMembers :: ByteString -> Either String [(Key, ByteString)]
+orderedMembers = collect [] . afterDelimiter
+  where
+    collect entries members = case bsToTokens members of
+      TkText name afterKey -> do
+        (value, rest) <- readMemberValue afterKey
+        let nextEntries = (Key.fromText name, value) : entries
+        case Char8.uncons rest of
+          Just (',', next) -> collect nextEntries (Char8.dropWhile jsonSpace next)
+          Just ('}', _) -> Right (reverse nextEntries)
+          _ -> Left "invalid System One request object"
+      _ -> Left "invalid System One request object"
+
+afterDelimiter :: ByteString -> ByteString
+afterDelimiter = Char8.dropWhile jsonSpace . BS.drop 1 . Char8.dropWhile jsonSpace
+
+readMemberValue :: ByteString -> Either String (ByteString, ByteString)
+readMemberValue afterKey = do
+  let start = afterDelimiter afterKey
+  rest <- checkStructure (bsToTokens start)
+  pure (BS.take (BS.length start - BS.length rest) start, Char8.dropWhile jsonSpace rest)
 
 encodeNativeSystemOne :: Maybe Text -> NativeSystemOneRequest -> LBS.ByteString
 encodeNativeSystemOne runner (NativeSystemOneRequest wire _) = case runner of
@@ -222,10 +241,10 @@ parseAnswer binding fields = case binding of
     probabilities <- fields .: "probabilities"
     unless (coversKeys probabilities keys)
       (fail "choice probabilities must match the configured alternatives")
-    let pairs = KeyMap.toAscList probabilities
+    pairs <- traverse (\key -> (,) key <$> probabilities .: key) keys
     checkDistribution [p | (_, p) <- pairs]
     selected <- maybe (fail "choice must identify a configured alternative") pure
-      (KeyMap.lookup (Key.fromText choice) probabilities)
+      (lookup (Key.fromText choice) pairs)
     unless (all (\(_, p) -> compareProbability selected p /= LT) pairs)
       (fail "choice must identify a highest-probability alternative")
     confidence <- probabilityField "confidence"

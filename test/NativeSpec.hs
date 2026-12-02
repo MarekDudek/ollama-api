@@ -285,6 +285,26 @@ main = hspec $ do
       (const () <$> nativeSystemOneRequest model rawState
         "{\"z\":{\"type\":\"noul\",\"instructions\":{\"step\":1,\"step\":2}}}" [] Nothing) `shouldSatisfy` isLeft
 
+    it "binds an adapted System One reply without scanning the request images" $ do
+      model <- fixtureModel
+      state <- just (mkState "text")
+      questions <- right (parseQuestions
+        "{\"q\":{\"type\":\"choice\",\"instructions\":\"Pick\",\"criteria\":{\"\\u007a\":null,\"a\":null}}}")
+      -- The encoded image array exceeds the checked JSON value limit.
+      let images = replicate 262144 (SystemOne.encodeMedia "x")
+          request = mkSystemOneRequest model state questions images Nothing
+          legacy = prepareSystemOne ConfiguredServer request
+          adapted = prepareNativeSystemOne Nothing (nativeSystemOneFromRequest request)
+          raw = "{\"model\":\"fixture\",\"answers\":{\"q\":{\"type\":\"choice\",\"choice\":\"z\","
+            <> "\"probabilities\":{\"a\":0.5,\"z\":0.5},\"confidence\":1}},"
+            <> "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+      singleRequest adapted `shouldBe` singleRequest legacy
+      body <- right (singleResponse adapted 200)
+      reply <- right (interpretBody body raw)
+      nativeDecisionAnswers (replyValue reply) `shouldBe`
+        [("q", NativeChoiceAnswer "z" [("z", 0.5), ("a", 0.5)] 1)]
+      replyBytes reply `shouldBe` raw
+
     it "preserves omitted instructions for the D3 and AutoTrust score scales" $ do
       model <- fixtureModel
       -- D3 accepts two levels and AutoTrust requires six.
@@ -382,7 +402,7 @@ main = hspec $ do
             <> ",\"confidence\":0.5}"
           replyWire = response (choice "{\"late\":0.75,\"early\":0.25}")
           expected = NativeSystemOneReply model
-            [("selection", NativeChoiceAnswer "late" [("early", 0.25), ("late", 0.75)] 0.5)] (SystemOne.Usage 5 1) Nothing
+            [("selection", NativeChoiceAnswer "late" [("late", 0.75), ("early", 0.25)] 0.5)] (SystemOne.Usage 5 1) Nothing
       (const () <$> parseQuestions rawQuestions) `shouldSatisfy` isLeft
       request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
       let operation = prepareNativeSystemOne Nothing request
@@ -398,6 +418,29 @@ main = hspec $ do
         (const () <$> nativeSystemOneRequest model "\"state\""
           ("{\"selection\":{\"type\":\"choice\",\"criteria\":" <> criteria <> "}}") [] Nothing)
           `shouldSatisfy` isLeft
+
+    it "projects tied choice probabilities in submitted order through both native request builders" $ do
+      model <- fixtureModel
+      state <- just (mkState "text")
+      let rawQuestions = "{\"selection\":{\"criteria\":{\"\\u007a\":\"Last\", \"a\":\"First\"},"
+            <> "\"type\":\"choice\",\"instructions\":\"Pick\"}}"
+          response probabilities = "{\"model\":\"fixture\",\"answers\":{\"selection\":{\"type\":\"choice\","
+            <> "\"choice\":\"z\",\"confidence\":0,\"probabilities\":" <> probabilities
+            <> "}},\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+          tied = response "{\"a\":0.5,\"z\":0.5}"
+      questions <- right (parseQuestions rawQuestions)
+      native <- right (nativeSystemOneRequest model "\"text\"" rawQuestions [] Nothing)
+      forM_ [native, nativeSystemOneFromRequest (mkSystemOneRequest model state questions [] Nothing)] $ \request -> do
+        let operation = prepareNativeSystemOne Nothing request
+        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+          (JSONBytes ("{\"model\":\"fixture\",\"state\":\"text\",\"questions\":" <> LBS.fromStrict rawQuestions <> "}"))
+        body <- right (singleResponse operation 200)
+        reply <- right (interpretBody body tied)
+        nativeDecisionAnswers (replyValue reply)
+          `shouldBe` [("selection", NativeChoiceAnswer "z" [("z", 0.5), ("a", 0.5)] 0)]
+        replyBytes reply `shouldBe` tied
+        forM_ ["{\"z\":0.3,\"a\":0.7}", "{\"z\":0.6,\"a\":0.6}", "{\"z\":0.5,\"b\":0.5}"] $ \invalid ->
+          interpretBody body (response invalid) `shouldSatisfy` malformed
 
     it "preserves JSON-valued System One noul descriptions and decodes the typed answer" $ do
       model <- fixtureModel
@@ -665,6 +708,54 @@ main = hspec $ do
           chatContent part <> chatContent (finalMessage final) `shouldBe` "Hello!"
           evalCount (chatMetrics final) `shouldBe` Just 2
         _ -> expectationFailure "expected chat progress and completion"
+
+    it "validates present Chat metadata in ordinary and native single and stream records" $ do
+      model <- fixtureModel
+      let input = chatInput model [userMessage "prompt"] defaultChatOptions
+          controls = defaultInferenceControls
+          record done content fields = "{\"message\":{\"role\":\"assistant\",\"content\":\""
+            <> content <> "\"},\"done\":" <> done <> fields <> "}"
+          progress = record "false" "part"
+          terminal = record "true" "end"
+          metadata = ",\"created_at\":\"2026-01-02T03:04:05.123456789-07:00\","
+            <> "\"eval_count\":3,\"prompt_eval_cached_count\":0,\"total_duration\":17"
+          expected = Metrics Nothing (Just "2026-01-02T03:04:05.123456789-07:00")
+            Nothing (Just 17) Nothing Nothing (Just 0) Nothing (Just 3) Nothing
+          absent = Metrics Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+          projectFinal final = (chatContent (finalMessage final), chatMetrics final)
+          projectRecord (Progress part) = Progress (chatContent part)
+          projectRecord (Terminal final) = Terminal (projectFinal final)
+          projectNative (Progress part) = Progress (chatContent (inferenceReplyValue part))
+          projectNative (Terminal final) = Terminal (projectFinal (inferenceReplyValue final))
+      ordinaryBody <- right (singleResponse (prepareChat ConfiguredServer input) 200)
+      nativeBody <- right (singleResponse (prepareNativeChat controls Nothing input) 200)
+      ordinaryStream <- right (streamResponse (prepareChatStream ConfiguredServer input) 200)
+      nativeStream <- right (streamResponse (prepareNativeChatStream controls Nothing input) 200)
+      forM_ [fmap projectFinal . interpretBody ordinaryBody,
+             fmap (projectFinal . inferenceReplyValue) . interpretBody nativeBody] $ \decode -> do
+        decode (terminal metadata) `shouldBe` Right ("end", expected)
+        decode (terminal "") `shouldBe` Right ("end", absent)
+        decode (progress metadata) `shouldBe` Left IncompleteSingle
+        decode "{\"error\":\"stopped\",\"extension\":1}" `shouldBe` Left (ProviderError "stopped")
+      forM_ [fmap projectRecord . ordinaryStream, fmap projectNative . nativeStream] $ \decode -> do
+        decode (progress metadata) `shouldBe` Right (Progress "part")
+        decode (progress "") `shouldBe` Right (Progress "part")
+        decode (terminal metadata) `shouldBe` Right (Terminal ("end", expected))
+        decode (terminal "") `shouldBe` Right (Terminal ("end", absent))
+        decode "{\"error\":\"stopped\",\"extension\":1}" `shouldBe` Left (ProviderError "stopped")
+      let invalid = [",\"created_at\":\"yesterday\"", ",\"created_at\":\"2026-01-02T03:04:05+24:00\"",
+                     ",\"created_at\":42", ",\"done_reason\":false"]
+            <> ["," <> key <> ":" <> value
+               | key <- ["\"total_duration\"", "\"load_duration\"", "\"prompt_eval_count\"",
+                         "\"prompt_eval_cached_count\"", "\"prompt_eval_duration\"", "\"eval_count\"", "\"eval_duration\""]
+               , value <- ["-1", "\"bad\"", "0.5", "9223372036854775808", "null"]]
+          decoders = [fmap (const ()) . interpretBody ordinaryBody, fmap (const ()) . interpretBody nativeBody,
+                      fmap (const ()) . ordinaryStream, fmap (const ()) . nativeStream]
+      forM_ decoders $ \decode -> do
+        forM_ invalid $ \bad -> do
+          decode (progress bad) `shouldSatisfy` malformed
+          decode (terminal bad) `shouldSatisfy` malformed
+        decode "{\"error\":\"stopped\",\"eval_count\":null}" `shouldSatisfy` malformed
 
     it "encodes options, image inputs, thinking choices and ordered tool history" $ do
       model <- fixtureModel
@@ -1450,6 +1541,49 @@ main = hspec $ do
       interpretBody body (document (usageBucketFixture 2 : drop 1 days)) `shouldSatisfy` malformed
       interpretBody body (document (take 7 days)) `shouldSatisfy` malformed
 
+    it "validates optional token counts in every usage summary, group and remainder" $ do
+      let document totals bucketAt = "{\n\"range\":\"7d\",\"scope\":\"team\",\"granularity\":\"day\",\"group_by\":\"model\","
+            <> "\"from\":\"2026-01-01T00:00:00Z\",\"until\":\"2026-01-08T12:00:00Z\",\"totals\":{"
+            <> totals <> "},\"buckets\":[" <> Char8.intercalate "," (map bucketAt [1 .. 8]) <> "]}\n"
+          summary own group remainder = "\"request_count\":0" <> own
+            <> ",\"groups\":[{\"model\":\"fixture\",\"request_count\":1" <> group
+            <> "}],\"remainder\":{\"request_count\":2" <> remainder <> "}"
+          nulls = ",\"input_tokens\":null,\"cached_input_tokens\":null,\"output_tokens\":null"
+          mixed = ",\"usage_usd\":0.125,\"input_tokens\":7,\"cached_input_tokens\":null,\"output_tokens\":0"
+          expected = UsageSummary (UsageMetrics 0 (Just 0.125) (Just 7) Nothing (Just 0))
+            (Just [("fixture", UsageMetrics 1 Nothing Nothing Nothing Nothing)])
+            (Just (UsageMetrics 2 Nothing Nothing Nothing Nothing))
+          raw = document (summary mixed nulls ",\"usage_usd\":null")
+            (\day -> usageBucketWith day (summary mixed "" nulls))
+          blank = summary "" "" ""
+          bucket day = usageBucketWith day blank
+      forM_ [ConfiguredServer, OllamaCloud] $ \destination -> do
+        body <- right (singleResponse (prepareUsage destination (UsageQuery Days7 Team True)) 200)
+        reply <- right (interpretBody body raw)
+        replyBytes reply `shouldBe` raw
+        eitherDecodeStrict' raw `shouldBe` Right (replyDocument reply)
+        usageTotals (replyValue reply) `shouldBe` expected
+        [measurements | UsageBucket _ _ _ measurements <- usageBuckets (replyValue reply)]
+          `shouldBe` replicate 8 expected
+        let precise = ",\"usage_usd\":" <> Char8.replicate 512 '1' <> "e+1"
+            usageAmount bytes = usageValue . summaryMetrics . usageTotals . replyValue <$> interpretBody body bytes
+        control <- right (usageAmount (document (summary precise "" "") bucket))
+        control `shouldSatisfy` (/= Nothing)
+        forM_ [nulls <> precise, precise <> nulls] $ \fields ->
+          usageAmount (document (summary fields "" "") bucket) `shouldBe` Right control
+        forM_ ["input_tokens", "cached_input_tokens", "output_tokens"] $ \field -> do
+          let bad = ",\"" <> field <> "\":-1"
+          forM_ [summary bad "" "", summary "" bad "", summary "" "" bad] $ \invalid -> do
+            interpretBody body (document invalid bucket) `shouldSatisfy` malformed
+            forM_ [1 .. 8] $ \target ->
+              interpretBody body (document blank (\day -> if day == target then usageBucketWith day invalid else bucket day))
+                `shouldSatisfy` malformed
+          interpretBody body (document (summary bad nulls "") bucket) `shouldSatisfy` malformed
+        interpretBody body (document (summary ",\"input_tokens\":null,\"input_tokens\":0" "" "") bucket)
+          `shouldSatisfy` malformed
+        other <- right (singleResponse (prepareUsage destination (UsageQuery Days7 Self True)) 200)
+        interpretBody other raw `shouldSatisfy` malformed
+
     it "binds balance and both hosted web requests to their metadata and result types" $ do
       search <- prepareWebSearch <$> right (mkSearchRequest "fixture" (Just 2))
       fetch <- prepareWebFetch <$> right (mkFetchRequest "https://example.com/hello")
@@ -1604,6 +1738,24 @@ main = hspec $ do
         , ModelRecommendation "numeric-default" "Numeric default" Nothing Nothing Nothing Nothing Nothing
         ]
 
+    it "requires nonnegative recommendation estimates while retaining zero and null estimates" $ do
+      body <- right (singleResponse prepareModelRecommendations 200)
+      let document fields = "{\"recommendations\":[{\"model\":\"fixture:cloud\",\"description\":\"Cloud\","
+            <> "\"context_length\":262144,\"max_output_tokens\":32768},"
+            <> "{\"model\":\"fixture-local\",\"description\":\"Local\",\"thinking\":{\"default\":7}" <> fields <> "}]}"
+          raw = document ",\"context_length\":0,\"max_output_tokens\":null,\"vram_bytes\":0"
+      reply <- right (interpretBody body raw)
+      replyBytes reply `shouldBe` raw
+      recommendations (replyValue reply) `shouldBe`
+        [ ModelRecommendation "fixture:cloud" "Cloud" (Just 262144) (Just 32768) Nothing Nothing Nothing
+        , ModelRecommendation "fixture-local" "Local" (Just 0) Nothing (Just 0) Nothing Nothing
+        ]
+      forM_ ["context_length", "max_output_tokens", "vram_bytes"] $ \field -> do
+        let decode value = interpretBody body (document (",\"" <> field <> "\":" <> value))
+        decode "-1" `shouldSatisfy` malformed
+        fmap (last . recommendations . replyValue) (decode "null")
+          `shouldBe` Right (ModelRecommendation "fixture-local" "Local" Nothing Nothing Nothing Nothing Nothing)
+
 checkLocalFailures :: (Eq a, Show a) => PreparedSingle a -> [(Int, ByteString)] -> Expectation
 checkLocalFailures operation failures = do
   forM_ ((200, "{\"error\":\"synthetic-secret\",\"signin_url\":\"https://example.test/connect?key=synthetic-secret\"}") : failures) $
@@ -1620,8 +1772,11 @@ checkLocalFailures operation failures = do
     (const () <$> singleResponse operation status) `shouldBe` Left (UnexpectedStatus status)
 
 usageBucketFixture :: Int -> ByteString
-usageBucketFixture day =
-  "{\"from\":\"" <> midnight day <> "\",\"until\":\"" <> untilTime <> "\",\"request_count\":0"
+usageBucketFixture day = usageBucketWith day "\"request_count\":0"
+
+usageBucketWith :: Int -> ByteString -> ByteString
+usageBucketWith day summary =
+  "{\"from\":\"" <> midnight day <> "\",\"until\":\"" <> untilTime <> "\"," <> summary
     <> (if day == 8 then ",\"partial\":true}" else "}")
   where
     midnight dayNumber = "2026-01-0" <> Char8.pack (show dayNumber) <> "T00:00:00Z"
