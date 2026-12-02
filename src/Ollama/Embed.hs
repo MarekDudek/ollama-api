@@ -3,6 +3,7 @@
 
 module Ollama.Embed
   ( embedEndpoint
+  , legacyEmbeddingsEndpoint
   , EmbedInput (..)
   , EmbedRequest
   , mkEmbedRequest
@@ -34,6 +35,9 @@ import Ollama.Internal.JSONEndpoint (JSONEndpoint, postJSON)
 
 embedEndpoint :: JSONEndpoint
 embedEndpoint = postJSON "/api/embed"
+
+legacyEmbeddingsEndpoint :: JSONEndpoint
+legacyEmbeddingsEndpoint = postJSON "/api/embeddings"
 
 data EmbedInput = SingleInput Text | BatchInput (NonEmpty Text)
   deriving (Eq, Show)

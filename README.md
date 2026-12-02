@@ -101,3 +101,8 @@ are available in a Git checkout and are not part of the source archive.
 The compatibility checksum file `ci/legacy-0.1.2.0.sha256` records the legacy
 modules and regression suite at the initial public version. Review intentional
 changes to that baseline together with their compatibility consequences.
+The Chat and Embed checksums include a reviewed metadata-only exception from
+the [original baseline at `db2146e`](https://github.com/MarekDudek/ollama-api/blob/db2146e713229e2f7b31fa1f20c31425c6d04ed4/ci/legacy-0.1.2.0.sha256).
+Chat exports `chatEndpoint` and projects its existing accessors from it.
+Embed exports `legacyEmbeddingsEndpoint` for `/api/embeddings`. Both modules
+retain their existing public signatures and codec implementations.

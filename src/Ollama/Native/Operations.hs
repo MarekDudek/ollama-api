@@ -57,9 +57,9 @@ import qualified Ollama.Account as Account
   )
 import Ollama.BlobDigest
   ( blobCheckMethod, blobContentType, blobPath, blobPresenceStatuses, blobUploadMethod, blobUploadStatuses )
-import qualified Ollama.Chat as Chat (chatPath)
+import qualified Ollama.Chat as Chat (chatEndpoint)
 import qualified Ollama.Delete as Delete (deleteContentType, deleteMethod, deletePath, deleteSuccessStatus, encodeDeleteRequest)
-import qualified Ollama.Embed as Embed (embedEndpoint)
+import qualified Ollama.Embed as Embed (embedEndpoint, legacyEmbeddingsEndpoint)
 import qualified Ollama.Generate as Generate (generateEndpoint)
 import Ollama.GenerationFields (field, keepAliveField, optional, optionsField)
 import Ollama.Internal.CheckedJSON (checkStructure, jsonSpace)
@@ -240,19 +240,16 @@ decodeNativeError bytes =
       | 400 <= status && status <= 599 = pure status
       | otherwise = fail "expected an HTTP error status"
 
-chatEndpoint :: JSONEndpoint
-chatEndpoint = postJSON Chat.chatPath
-
 prepareChat :: Destination -> ChatInput -> PreparedSingle ChatFinal
 prepareChat destination input =
   let !logprobs = chatProbabilityRequested input
-  in prepareJSON destination chatEndpoint (encodeChat False defaultInferenceControls Nothing input)
+  in prepareJSON destination Chat.chatEndpoint (encodeChat False defaultInferenceControls Nothing input)
        (RequiredBody (singleInference ChatFinal (decodeChat logprobs)))
 
 prepareChatStream :: Destination -> ChatInput -> PreparedStream ChatPart ChatFinal
 prepareChatStream destination input =
   let !logprobs = chatProbabilityRequested input
-  in prepareJSONStream destination chatEndpoint (encodeChat True defaultInferenceControls Nothing input)
+  in prepareJSONStream destination Chat.chatEndpoint (encodeChat True defaultInferenceControls Nothing input)
        (streamInference ChatFinal (decodeChat logprobs))
 
 prepareGenerate :: Destination -> GenerateInput -> PreparedSingle GenerateFinal
@@ -276,7 +273,7 @@ prepareNativeChat :: InferenceControls -> Maybe [NativeToolDefinition] -> ChatIn
   -> PreparedSingle (InferenceReply ChatFinal)
 prepareNativeChat controls tools input =
   let !logprobs = chatProbabilityRequested input
-  in prepareJSON ConfiguredServer chatEndpoint (encodeChat False controls tools input)
+  in prepareJSON ConfiguredServer Chat.chatEndpoint (encodeChat False controls tools input)
        (RequiredBody (singleInference (completeRemote ChatFinal) (decodeChatReply logprobs)))
 
 -- | Streaming form of 'prepareNativeChat'.
@@ -284,7 +281,7 @@ prepareNativeChatStream :: InferenceControls -> Maybe [NativeToolDefinition] -> 
   -> PreparedStream (InferenceReply ChatPart) (InferenceReply ChatFinal)
 prepareNativeChatStream controls tools input =
   let !logprobs = chatProbabilityRequested input
-  in prepareJSONStream ConfiguredServer chatEndpoint (encodeChat True controls tools input)
+  in prepareJSONStream ConfiguredServer Chat.chatEndpoint (encodeChat True controls tools input)
        (streamInference (completeRemote ChatFinal) (decodeChatReply logprobs))
 
 -- | Opt into configured-server Generate controls, an optional Go prompt
@@ -452,7 +449,7 @@ validateVectors expected result
 -- one vector under @embedding@. An empty vector is a valid reply.
 prepareLegacyEmbeddings :: LegacyEmbeddingsRequest -> PreparedSingle (Reply LegacyEmbeddings)
 prepareLegacyEmbeddings request =
-  prepareJSON ConfiguredServer (postJSON "/api/embeddings") bytes (RequiredBody decodeLegacyEmbeddings)
+  prepareJSON ConfiguredServer Embed.legacyEmbeddingsEndpoint bytes (RequiredBody decodeLegacyEmbeddings)
   where
     bytes = Encoding.encodingToLazyByteString $ Encoding.pairs $
       field "model" (modelText (legacyEmbeddingsModel request))

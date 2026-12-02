@@ -77,10 +77,10 @@ allowedImports =
   , ("Ollama.BlobDigest",
       "BlobDigest BlobPresence BlobPresence(..) BlobUpload BlobUpload(..) blobCheckMethod blobContentType \
       \blobDigestText blobPath blobPresenceStatuses blobUploadMethod blobUploadStatuses parseBlobDigest")
-  , ("Ollama.Chat", "chatPath")
+  , ("Ollama.Chat", "chatEndpoint")
   , ("Ollama.Delete",
       "DeleteRequest deleteContentType deleteMethod deletePath deleteSuccessStatus encodeDeleteRequest mkDeleteRequest")
-  , ("Ollama.Embed", "embedEndpoint")
+  , ("Ollama.Embed", "embedEndpoint legacyEmbeddingsEndpoint")
   , ("Ollama.Generate", "generateEndpoint")
   , ("Ollama.GenerationFields",
       "KeepAlive KeepAlive(..) Logprob Logprob(..) Logprobs Logprobs(..) RequestFormat RequestFormat(..) \

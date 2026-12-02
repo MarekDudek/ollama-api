@@ -17,6 +17,7 @@ import Data.Text (Text)
 import qualified Data.Text.Encoding as Text (decodeUtf8, encodeUtf8)
 import DiscoveryChecks (discoveryChecks)
 import GHC.Conc (disableAllocationLimit, enableAllocationLimit, setAllocationCounter)
+import qualified Ollama.Chat as LegacyChat
 import Ollama.Native.Contracts
 import Ollama.Native.Framing
 import Ollama.Native.Operations
@@ -673,6 +674,10 @@ main = hspec $ do
         decodeNativeError ("{\"error\":\"failed\",\"StatusCode\":429,\"Status\":" <> invalid <> "}") `shouldSatisfy` malformed
 
   describe "prepared inference" $ do
+    it "retains the legacy Chat endpoint accessors" $
+      (LegacyChat.chatMethod, LegacyChat.chatPath, LegacyChat.chatContentType, LegacyChat.chatSuccessStatus)
+        `shouldBe` ("POST", "/api/chat", "application/json", 200)
+
     it "binds exact bytes, destination, status and single/stream mode for both endpoints" $ do
       model <- fixtureModel
       let chat = chatInput model [userMessage "Say hello"] defaultChatOptions
@@ -683,13 +688,19 @@ main = hspec $ do
           generateStream = prepareGenerateStream ConfiguredServer generate
           chatPrefix = "{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}],\"stream\":"
           genPrefix = "{\"model\":\"fixture\",\"prompt\":\"Say hello\",\"system\":\"\",\"stream\":"
-      checkJSON (singleRequest chatSingle) ConfiguredServer ConfiguredByExecutor "/api/chat" (JSONBytes (chatPrefix <> "false}"))
-      checkJSON (streamRequest chatStream) OllamaCloud DirectCloudBearer "/api/chat" (JSONBytes (chatPrefix <> "true}"))
+      forM_ [(ConfiguredServer, ConfiguredByExecutor), (OllamaCloud, DirectCloudBearer)] $ \(destination, identity) -> do
+        let single = prepareChat destination chat
+            stream = prepareChatStream destination chat
+        checkJSON (singleRequest single) destination identity "/api/chat" (JSONBytes (chatPrefix <> "false}"))
+        checkJSON (streamRequest stream) destination identity "/api/chat" (JSONBytes (chatPrefix <> "true}"))
+        (() <$ singleResponse single 200) `shouldBe` Right ()
+        (() <$ streamResponse stream 200) `shouldBe` Right ()
+        checkOnly200 single
+        (() <$ streamResponse stream 201) `shouldBe` Left (UnexpectedStatus 201)
       checkJSON (singleRequest generateSingle) OllamaCloud DirectCloudBearer "/api/generate" (JSONBytes (genPrefix <> "false}"))
       checkJSON (streamRequest generateStream) ConfiguredServer ConfiguredByExecutor "/api/generate" (JSONBytes (genPrefix <> "true}"))
 
       (const () <$> singleResponse generateSingle 404) `shouldBe` Left (UnexpectedStatus 404)
-      (const () <$> streamResponse chatStream 201) `shouldBe` Left (UnexpectedStatus 201)
 
       chatBody <- right (singleResponse chatSingle 200)
       completedChat <- right (interpretBody chatBody "{\"message\":{\"role\":\"assistant\",\"content\":\"Hello!\"},\"done\":true,\"eval_count\":2}")
@@ -835,7 +846,8 @@ main = hspec $ do
           secondArgs = "{\"a\":1e-2,\"z\":[0,-0]}"
           calls = "[{\"id\":\"first\",\"funct\\u0069on\":{\"index\":5,\"name\":\"read\","
             <> "\"argu\\u006dents\":" <> firstArgs <> "}},"
-            <> "{\"function\":{\"index\":1,\"name\":\"write\",\"arguments\":" <> secondArgs <> "}}]"
+            <> "{\"function\":{\"index\":1,\"name\":\"write\",\"arguments\":" <> secondArgs <> "}},"
+            <> "{\"id\":\"third\",\"function\":{\"index\":3,\"name\":\"list\",\"arguments\":{}}}]"
           chatReply items = "{\"mess\\u0061ge\":{\"role\":\"assistant\",\"tool_\\u0063alls\":" <> items <> "},\"done\":true}"
           generateReply items = "{\"done\":true,\"tool_\\u0063alls\":" <> items <> "}"
       chatBody <- right (singleResponse (prepareChat ConfiguredServer chat) 200)
@@ -845,20 +857,22 @@ main = hspec $ do
       forM_ [decodeChatCalls, decodeGenerateCalls] $ \decode -> do
         decoded <- right (decode calls)
         map (\call -> (toolCallId call, toolCallIndex call, toolCallName call)) decoded
-          `shouldBe` [(Just "first", Just 5, "read"), (Nothing, Just 1, "write")]
+          `shouldBe` [(Just "first", Just 5, "read"), (Nothing, Just 1, "write"), (Just "third", Just 3, "list")]
         let history = Message Assistant "" Nothing [] decoded Nothing
         snd (singleRequest (prepareChat ConfiguredServer (chatInput model [history] defaultChatOptions)))
           `shouldBe` JSONBytes
             ("{\"model\":\"fixture\",\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
               <> "{\"id\":\"first\",\"function\":{\"index\":5,\"name\":\"read\",\"arguments\":"
               <> LBS.fromStrict firstArgs <> "}},{\"function\":{\"index\":1,\"name\":\"write\",\"arguments\":"
-              <> LBS.fromStrict secondArgs <> "}}]}],\"stream\":false}")
+              <> LBS.fromStrict secondArgs <> "}},{\"id\":\"third\",\"function\":{\"index\":3,\"name\":\"list\","
+              <> "\"arguments\":{}}}]}],\"stream\":false}")
         fmap length (decode "[]") `shouldBe` Right 0
         forM_
           [ ("null", "Error in $: expected a tool call array")
           , ("[0,{}]", "Error in $: parsing tool call failed, expected Object, but encountered Number")
           , ("[{},0]", "Error in $: key \"function\" not found")
           , ("[{\"function\":{\"name\":\"read\"}}]", "Error in $: missing expected JSON member")
+          , ("[{\"id\":\"third\",\"function\":{\"index\":3,\"name\":\"list\"}}]", "Error in $: missing expected JSON member")
           , ("[{\"function\":{\"name\":\"read\",\"arguments\":[]}}]", "Error in $: expected a JSON object")
           , ("[0,{\"function\":{},\"funct\\u0069on\":{}}]", "duplicate JSON key: \"function\"")
           , ("[{\"function\":{\"name\":\"read\",\"arguments\":{},\"argu\\u006dents\":{}}}]",
@@ -1539,6 +1553,21 @@ main = hspec $ do
       forM_ [" \r\n", "{}"] $ \raw -> interpretBody deleted raw `shouldBe` Left UnexpectedBody
 
   describe "prepared services" $ do
+    it "keeps System One integer keep-alive boundaries and residency values" $ do
+      model <- fixtureModel
+      state <- just (mkState "text")
+      let questionBytes = "{\"q\":{\"type\":\"choice\",\"instructions\":\"Pick\",\"criteria\":{\"a\":null,\"b\":null}}}"
+      questions <- right (parseQuestions questionBytes)
+      forM_ [("9223372036854775807", "9223372036854775807"), ("0", "0"), ("-1", "-1")] $ \(input, seconds) -> do
+        keepAlive <- right (parseKeepAlive input)
+        let request = mkSystemOneRequest model state questions [] (Just keepAlive)
+        checkJSON (singleRequest (prepareSystemOne ConfiguredServer request)) ConfiguredServer ConfiguredByExecutor
+          "/v1/systemone" (JSONBytes
+            ("{\"model\":\"fixture\",\"state\":\"text\",\"questions\":"
+              <> LBS.fromStrict questionBytes <> ",\"keep_alive\":" <> seconds <> "}"))
+      forM_ ["9223372036854775808", "-9223372036854775809", "-2"] $ \input ->
+        (() <$ parseKeepAlive input) `shouldBe` Left "keep-alive seconds out of range"
+
     it "binds the System One decoder to the sent names, alternatives and score scale" $ do
       model <- fixtureModel
       state <- just (mkState "fixture state")

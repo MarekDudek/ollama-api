@@ -6,6 +6,7 @@ module Ollama.Chat
   , ChatRequest (..)
   , mkChatRequest
   , encodeChatRequest
+  , chatEndpoint
   , chatMethod
   , chatPath
   , chatContentType
@@ -35,16 +36,21 @@ import Ollama.GenerationFields
   , parseLogprobs, parseMetadata, probabilityFields
   )
 import Ollama.Internal.CheckedJSON (decodeChecked)
+import Ollama.Internal.JSONEndpoint
+  (JSONEndpoint, endpointMethod, endpointPath, endpointContentType, endpointSuccessStatus, postJSON)
 import Ollama.JSON (CheckedObject)
 import Ollama.Model (Model, modelText)
 
+chatEndpoint :: JSONEndpoint
+chatEndpoint = postJSON "/api/chat"
+
 chatMethod, chatPath, chatContentType :: ByteString
-chatMethod = "POST"
-chatPath = "/api/chat"
-chatContentType = "application/json"
+chatMethod = endpointMethod chatEndpoint
+chatPath = endpointPath chatEndpoint
+chatContentType = endpointContentType chatEndpoint
 
 chatSuccessStatus :: Int
-chatSuccessStatus = 200
+chatSuccessStatus = endpointSuccessStatus chatEndpoint
 
 data ChatMessage
   = SystemMessage Text
