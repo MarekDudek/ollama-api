@@ -23,7 +23,7 @@ extra-doc-files:
   - docs/native-coverage.md
   - docs/prepared-operations.md
 dependencies:
-  - base >= 4.14 && < 5
+  - base >= 4.20 && < 5
 ghc-options:
   - -Wall
   - -Wcompat

@@ -41,8 +41,8 @@ module Ollama.Native.Contracts
   , SystemOneRequest, mkSystemOneRequest, SystemOneResponse (..), Answer (..)
   , NativeSystemOneRequest, NativeSystemOneReply (..), NativeSystemOneAnswer (..)
   , nativeSystemOneRequest, nativeSystemOneFromRequest
-  , Questions, Question (..), parseQuestions, State, mkState, parseStateJSON
-  , Media, encodeMedia, SystemOneKeepAlive
+  , Questions, Question (..), parseQuestions, questionDefinitions, State, mkState, parseStateJSON
+  , Media, encodeMedia, SystemOneKeepAlive, parseKeepAlive
   , UsageQuery (..), UsageRange (..), UsageScope (..), Usage (..)
   , UsageMetrics (..), UsageSummary (..), UsageBucket (..)
   , Balance (..), Included (..), Period (..), LegacyLimit (..)
@@ -88,12 +88,12 @@ import Ollama.Native
 import Ollama.Reply (Reply, replyBytes, replyDocument, replyFields, replyValue)
 import Ollama.SystemOne
   ( Answer (..), Media, Question (..), Questions, State, SystemOneKeepAlive, SystemOneRequest, SystemOneResponse (..)
-  , encodeMedia, mkState, mkSystemOneRequest, parseQuestions, parseStateJSON
+  , encodeMedia, mkState, mkSystemOneRequest, parseKeepAlive, parseQuestions, parseStateJSON, questionDefinitions
   )
 import Ollama.Web (FetchRequest, FetchResult (..), SearchRequest, SearchResult (..), mkFetchRequest, mkSearchRequest)
 import Prelude
-  ( Bool (True), Double, Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
-  , maybe, not, otherwise, (<=)
+  ( Bool, Double, Either (Left, Right), Eq, Int, Maybe (Just, Nothing), Show, String
+  , not, otherwise, (<=)
   )
 
 -- | Selects the origin profile. The caller supplies the configured server
@@ -422,11 +422,12 @@ data MediaItem = MediaItem (Maybe Text) (Maybe ByteString) (Maybe ByteString)
 -- | Supply optional text, image bytes and audio bytes in that order.
 -- At least one field must be nonempty. Preparation encodes the media bytes.
 mediaItem :: Maybe Text -> Maybe ByteString -> Maybe ByteString -> Either InputError MediaItem
-mediaItem text image audio
-  | maybeEmpty Text.null text, maybeEmpty BS.null image, maybeEmpty BS.null audio = Left EmptyMediaItem
-  | otherwise = Right (MediaItem (nonempty Text.null text) (nonempty BS.null image) (nonempty BS.null audio))
+mediaItem text image audio =
+  case (nonempty Text.null text, nonempty BS.null image, nonempty BS.null audio) of
+    (Nothing, Nothing, Nothing) -> Left EmptyMediaItem
+    (normalizedText, normalizedImage, normalizedAudio) ->
+      Right (MediaItem normalizedText normalizedImage normalizedAudio)
   where
-    maybeEmpty isEmpty = maybe True isEmpty
     nonempty isEmpty value = case value of
       Just item | not (isEmpty item) -> Just item
       _ -> Nothing

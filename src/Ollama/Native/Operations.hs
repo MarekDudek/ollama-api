@@ -57,7 +57,10 @@ import qualified Ollama.Account as Account
   )
 import Ollama.BlobDigest
   ( blobCheckMethod, blobContentType, blobPath, blobPresenceStatuses, blobUploadMethod, blobUploadStatuses )
+import qualified Ollama.Chat as Chat (chatPath)
 import qualified Ollama.Delete as Delete (deleteContentType, deleteMethod, deletePath, deleteSuccessStatus, encodeDeleteRequest)
+import qualified Ollama.Embed as Embed (embedEndpoint)
+import qualified Ollama.Generate as Generate (generateEndpoint)
 import Ollama.GenerationFields (field, keepAliveField, optional, optionsField)
 import Ollama.Internal.CheckedJSON (checkStructure, jsonSpace)
 import Ollama.Internal.ExactJSON (decodeExact)
@@ -237,28 +240,33 @@ decodeNativeError bytes =
       | 400 <= status && status <= 599 = pure status
       | otherwise = fail "expected an HTTP error status"
 
+chatEndpoint :: JSONEndpoint
+chatEndpoint = postJSON Chat.chatPath
+
 prepareChat :: Destination -> ChatInput -> PreparedSingle ChatFinal
 prepareChat destination input =
   let !logprobs = chatProbabilityRequested input
-  in jsonSingle destination "/api/chat" (encodeChat False defaultInferenceControls Nothing input)
-       (singleInference ChatFinal (decodeChat logprobs))
+  in prepareJSON destination chatEndpoint (encodeChat False defaultInferenceControls Nothing input)
+       (RequiredBody (singleInference ChatFinal (decodeChat logprobs)))
 
 prepareChatStream :: Destination -> ChatInput -> PreparedStream ChatPart ChatFinal
 prepareChatStream destination input =
   let !logprobs = chatProbabilityRequested input
-  in jsonStream destination "/api/chat" (encodeChat True defaultInferenceControls Nothing input)
+  in prepareJSONStream destination chatEndpoint (encodeChat True defaultInferenceControls Nothing input)
        (streamInference ChatFinal (decodeChat logprobs))
 
 prepareGenerate :: Destination -> GenerateInput -> PreparedSingle GenerateFinal
 prepareGenerate destination input =
   let !logprobs = generateProbabilityRequested input
-  in jsonSingle destination "/api/generate" (encodeGenerate False defaultInferenceControls Nothing Nothing input)
-       (singleInference GenerateFinal (decodeGenerate logprobs))
+  in prepareJSON destination Generate.generateEndpoint
+       (encodeGenerate False defaultInferenceControls Nothing Nothing input)
+       (RequiredBody (singleInference GenerateFinal (decodeGenerate logprobs)))
 
 prepareGenerateStream :: Destination -> GenerateInput -> PreparedStream GeneratePart GenerateFinal
 prepareGenerateStream destination input =
   let !logprobs = generateProbabilityRequested input
-  in jsonStream destination "/api/generate" (encodeGenerate True defaultInferenceControls Nothing Nothing input)
+  in prepareJSONStream destination Generate.generateEndpoint
+       (encodeGenerate True defaultInferenceControls Nothing Nothing input)
        (streamInference GenerateFinal (decodeGenerate logprobs))
 
 -- | Opt into configured-server Chat controls and per-record remote origin metadata.
@@ -268,15 +276,15 @@ prepareNativeChat :: InferenceControls -> Maybe [NativeToolDefinition] -> ChatIn
   -> PreparedSingle (InferenceReply ChatFinal)
 prepareNativeChat controls tools input =
   let !logprobs = chatProbabilityRequested input
-  in jsonSingle ConfiguredServer "/api/chat" (encodeChat False controls tools input)
-       (singleInference (completeRemote ChatFinal) (decodeChatReply logprobs))
+  in prepareJSON ConfiguredServer chatEndpoint (encodeChat False controls tools input)
+       (RequiredBody (singleInference (completeRemote ChatFinal) (decodeChatReply logprobs)))
 
 -- | Streaming form of 'prepareNativeChat'.
 prepareNativeChatStream :: InferenceControls -> Maybe [NativeToolDefinition] -> ChatInput
   -> PreparedStream (InferenceReply ChatPart) (InferenceReply ChatFinal)
 prepareNativeChatStream controls tools input =
   let !logprobs = chatProbabilityRequested input
-  in jsonStream ConfiguredServer "/api/chat" (encodeChat True controls tools input)
+  in prepareJSONStream ConfiguredServer chatEndpoint (encodeChat True controls tools input)
        (streamInference (completeRemote ChatFinal) (decodeChatReply logprobs))
 
 -- | Opt into configured-server Generate controls, an optional Go prompt
@@ -289,15 +297,15 @@ prepareNativeGenerate :: InferenceControls -> Maybe NonEmptyText -> Maybe [Int64
   -> PreparedSingle (InferenceReply NativeGenerateFinal)
 prepareNativeGenerate controls template context input =
   let !logprobs = generateProbabilityRequested input
-  in jsonSingle ConfiguredServer "/api/generate" (encodeGenerate False controls template context input)
-       (singleInference completeNativeGenerate (decodeGenerateReply logprobs))
+  in prepareJSON ConfiguredServer Generate.generateEndpoint (encodeGenerate False controls template context input)
+       (RequiredBody (singleInference completeNativeGenerate (decodeGenerateReply logprobs)))
 
 -- | Streaming form of 'prepareNativeGenerate'.
 prepareNativeGenerateStream :: InferenceControls -> Maybe NonEmptyText -> Maybe [Int64] -> GenerateInput
   -> PreparedStream (InferenceReply GeneratePart) (InferenceReply NativeGenerateFinal)
 prepareNativeGenerateStream controls template context input =
   let !logprobs = generateProbabilityRequested input
-  in jsonStream ConfiguredServer "/api/generate" (encodeGenerate True controls template context input)
+  in prepareJSONStream ConfiguredServer Generate.generateEndpoint (encodeGenerate True controls template context input)
        (streamInference completeNativeGenerate (decodeGenerateReply logprobs))
 
 completeNativeGenerate :: InferenceReply GeneratePart -> (Metrics, Maybe [Int64]) -> InferenceReply NativeGenerateFinal
@@ -322,9 +330,7 @@ requestsLogprobs = maybe False (\_ -> True) . inferenceLogprobs
 
 singleInference :: (part -> terminal -> final)
   -> (ByteString -> Either ProtocolError (part, Maybe terminal)) -> ByteString -> Either ProtocolError final
-singleInference complete decode bytes = do
-  (part, terminal) <- decode bytes
-  maybe (Left IncompleteSingle) (Right . complete part) terminal
+singleInference complete decode = decodeSingle (streamInference complete decode)
 
 streamInference :: (part -> terminal -> final) -> (ByteString -> Either ProtocolError (part, Maybe terminal))
   -> ByteString -> Either ProtocolError (Record part final)
@@ -332,18 +338,12 @@ streamInference complete decode bytes = do
   (part, terminal) <- decode bytes
   pure (maybe (Progress part) (Terminal . complete part) terminal)
 
-jsonSingle :: Destination -> ByteString -> LBS.ByteString
-  -> (ByteString -> Either ProtocolError a) -> PreparedSingle a
-jsonSingle destination path bytes decode =
-  PreparedSingle (jsonPost destination path) (JSONBytes bytes) [(200, RequiredBody decode)]
-
-jsonStream :: Destination -> ByteString -> LBS.ByteString
-  -> (ByteString -> Either ProtocolError (Record part final)) -> PreparedStream part final
-jsonStream destination path bytes =
-  PreparedStream (jsonPost destination path) (JSONBytes bytes) 200
-
-jsonPost :: Destination -> ByteString -> RequestHead
-jsonPost destination path = RequestHead destination "POST" path "" (Just "application/json")
+decodeSingle :: (ByteString -> Either ProtocolError (Record part final)) -> ByteString -> Either ProtocolError final
+decodeSingle decode bytes = do
+  record <- decode bytes
+  case record of
+    Progress _ -> Left IncompleteSingle
+    Terminal final -> Right final
 
 -- | Prepare embeddings for the selected input profile. The decoder checks
 -- the vector count against the encoded inputs and requires nonempty vectors
@@ -368,7 +368,7 @@ prepareEmbedding target runner request = do
         <> foldMap keepAliveField (embedKeepAlive options)
         <> foldMap optionsField (embedModelOptions options)
         <> optional "runner" (nonEmptyTextValue <$> runner)
-  pure (jsonSingle destination "/api/embed" bytes (decodeEmbeddings count))
+  pure (prepareJSON destination Embed.embedEndpoint bytes (RequiredBody (decodeEmbeddings count)))
   where
     (model, input, options) = embedRequestFields request
     destination = case target of
@@ -452,7 +452,7 @@ validateVectors expected result
 -- one vector under @embedding@. An empty vector is a valid reply.
 prepareLegacyEmbeddings :: LegacyEmbeddingsRequest -> PreparedSingle (Reply LegacyEmbeddings)
 prepareLegacyEmbeddings request =
-  jsonSingle ConfiguredServer "/api/embeddings" bytes decodeLegacyEmbeddings
+  prepareJSON ConfiguredServer (postJSON "/api/embeddings") bytes (RequiredBody decodeLegacyEmbeddings)
   where
     bytes = Encoding.encodingToLazyByteString $ Encoding.pairs $
       field "model" (modelText (legacyEmbeddingsModel request))
@@ -630,18 +630,11 @@ preparePushStream (PushInput model insecure) =
   lifecycleStream (Native.transferEndpoint Native.Push) (Native.encodeTransfer model (Just True) insecure)
 
 lifecycleSingle :: JSONEndpoint -> LBS.ByteString -> PreparedSingle (Reply Progress)
-lifecycleSingle endpoint bytes = prepareJSON ConfiguredServer endpoint bytes (RequiredBody decodeSingle)
-  where
-    decodeSingle raw = do
-      record <- decodeLifecycle raw
-      case record of
-        Terminal reply -> Right reply
-        Progress _ -> Left IncompleteSingle
+lifecycleSingle endpoint bytes =
+  prepareJSON ConfiguredServer endpoint bytes (RequiredBody (decodeSingle decodeLifecycle))
 
 lifecycleStream :: JSONEndpoint -> LBS.ByteString -> PreparedStream (Reply Progress) (Reply Progress)
-lifecycleStream endpoint bytes =
-  PreparedStream (endpointHead ConfiguredServer endpoint "" (Just (endpointContentType endpoint)))
-    (JSONBytes bytes) (endpointSuccessStatus endpoint) decodeLifecycle
+lifecycleStream endpoint bytes = prepareJSONStream ConfiguredServer endpoint bytes decodeLifecycle
 
 decodeLifecycle :: ByteString -> Either ProtocolError (Record (Reply Progress) (Reply Progress))
 decodeLifecycle raw = do
@@ -894,6 +887,12 @@ prepareJSON :: Destination -> JSONEndpoint -> LBS.ByteString -> SingleBody a -> 
 prepareJSON destination endpoint bytes decode =
   PreparedSingle (endpointHead destination endpoint "" (Just (endpointContentType endpoint)))
     (JSONBytes bytes) [(endpointSuccessStatus endpoint, decode)]
+
+prepareJSONStream :: Destination -> JSONEndpoint -> LBS.ByteString
+  -> (ByteString -> Either ProtocolError (Record part final)) -> PreparedStream part final
+prepareJSONStream destination endpoint bytes =
+  PreparedStream (endpointHead destination endpoint "" (Just (endpointContentType endpoint)))
+    (JSONBytes bytes) (endpointSuccessStatus endpoint)
 
 endpointHead :: Destination -> JSONEndpoint -> ByteString -> Maybe ByteString -> RequestHead
 endpointHead destination endpoint = RequestHead destination (endpointMethod endpoint) (endpointPath endpoint)

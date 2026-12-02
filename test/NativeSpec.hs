@@ -47,10 +47,10 @@ main = hspec $ do
         `shouldBe` streamRequest (prepareGenerateStream ConfiguredServer generate)
       forM_ [(singleRequest (prepareNativeChat controls Nothing chat), "false"),
              (streamRequest (prepareNativeChatStream controls Nothing chat), "true")] $ \(request, mode) ->
-        checkJSON request ConfiguredServer "/api/chat" (JSONBytes (chatPrefix <> mode <> controlsBytes <> "}"))
+        checkJSON request ConfiguredServer ConfiguredByExecutor "/api/chat" (JSONBytes (chatPrefix <> mode <> controlsBytes <> "}"))
       forM_ [(singleRequest (prepareNativeGenerate controls (Just template) Nothing generate), "false"),
              (streamRequest (prepareNativeGenerateStream controls (Just template) Nothing generate), "true")] $ \(request, mode) ->
-        checkJSON request ConfiguredServer "/api/generate"
+        checkJSON request ConfiguredServer ConfiguredByExecutor "/api/generate"
           (JSONBytes (genPrefix <> mode <> controlsBytes <> templateBytes <> "}"))
 
     it "encodes custom Chat tools and explicit empty replacements in both modes" $ do
@@ -76,12 +76,12 @@ main = hspec $ do
               streamRequest (prepareNativeChatStream controls (Just []) chat),
               streamRequest (prepareNativeChatStream controls Nothing chat),
               streamRequest (prepareChatStream ConfiguredServer chat), "true")] $ \(native, empty, unchanged, legacy, mode) -> do
-        checkJSON native ConfiguredServer "/api/chat" $ JSONBytes
+        checkJSON native ConfiguredServer ConfiguredByExecutor "/api/chat" $ JSONBytes
           (prefix mode <> ",\"tools\":[{\"type\":\"query\",\"items\":[{\"kind\":\"query\"},true,7,null],"
             <> functionBytes <> "}," <> standard <> "]}")
         unchanged `shouldBe` legacy
-        checkJSON legacy ConfiguredServer "/api/chat" (JSONBytes (prefix mode <> ",\"tools\":[" <> standard <> "]}"))
-        checkJSON empty ConfiguredServer "/api/chat" (JSONBytes (prefix mode <> ",\"tools\":[]}"))
+        checkJSON legacy ConfiguredServer ConfiguredByExecutor "/api/chat" (JSONBytes (prefix mode <> ",\"tools\":[" <> standard <> "]}"))
+        checkJSON empty ConfiguredServer ConfiguredByExecutor "/api/chat" (JSONBytes (prefix mode <> ",\"tools\":[]}"))
 
     it "encodes template-only Chat tools with omitted or empty function names in both modes" $ do
       model <- fixtureModel
@@ -95,9 +95,9 @@ main = hspec $ do
              (Just (NativeToolFunction Nothing (Just "Find") Nothing), ",\"function\":{\"description\":\"Find\"}"),
              (Just (NativeToolFunction (Just "") Nothing Nothing), ",\"function\":{\"name\":\"\"}")] $
         \(function, member) -> do
-          checkJSON (singleRequest (prepareNativeChat controls (tool function) chat)) ConfiguredServer "/api/chat"
+          checkJSON (singleRequest (prepareNativeChat controls (tool function) chat)) ConfiguredServer ConfiguredByExecutor "/api/chat"
             (JSONBytes (prefix "false" <> member <> "}]}"))
-          checkJSON (streamRequest (prepareNativeChatStream controls (tool function) chat)) ConfiguredServer "/api/chat"
+          checkJSON (streamRequest (prepareNativeChatStream controls (tool function) chat)) ConfiguredServer ConfiguredByExecutor "/api/chat"
             (JSONBytes (prefix "true" <> member <> "}]}"))
 
     it "replays terminal Generate context and distinguishes omission from an empty vector" $ do
@@ -137,7 +137,7 @@ main = hspec $ do
              (streamRequest (stream (Just [])), "true", ",\"context\":[]"),
              (singleRequest (single resumedSingle), "false", ",\"context\":[11,22]"),
              (streamRequest (stream resumedStream), "true", ",\"context\":[33,44]")] $ \(request, mode, member) ->
-        checkJSON request ConfiguredServer "/api/generate" (JSONBytes (prefix mode <> member <> "}"))
+        checkJSON request ConfiguredServer ConfiguredByExecutor "/api/generate" (JSONBytes (prefix mode <> member <> "}"))
       oldBody <- right (singleResponse (prepareGenerate ConfiguredServer input) 200)
       (generateContent . finalOutput <$> interpretBody oldBody (done ",\"context\":null")) `shouldBe` Right "end"
 
@@ -198,7 +198,7 @@ main = hspec $ do
              (EmptyBatch, "[]", "{\"model\":\"fixture\",\"embeddings\":[]}", [])] $ \(input, encoded, raw, expected) -> do
         request <- right (embedInput model input options)
         operation <- right (prepareEmbedWithRunner runner request)
-        checkJSON (singleRequest operation) ConfiguredServer "/api/embed" $ JSONBytes
+        checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/api/embed" $ JSONBytes
           ("{\"model\":\"fixture\",\"input\":" <> encoded <> ",\"truncate\":false,\"dimensions\":1,\"runner\":\"ggml\"}")
         (const () <$> singleResponse operation 413) `shouldBe` Left (UnexpectedStatus 413)
         body <- right (singleResponse operation 200)
@@ -260,7 +260,7 @@ main = hspec $ do
       replyBytes adaptedReply `shouldBe` reversed
       structured <- right (nativeSystemOneRequest model rawState rawQuestions [] Nothing)
       let operation = prepareNativeSystemOne (Just runner) structured
-      checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone" $ JSONBytes
+      checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone" $ JSONBytes
         ("{\"runner\":\"mlx\",\"model\":\"fixture\",\"state\":" <> LBS.fromStrict rawState
           <> ",\"questions\":" <> LBS.fromStrict rawQuestions <> "}")
       body <- right (singleResponse operation 200)
@@ -325,7 +325,7 @@ main = hspec $ do
         (const () <$> parseQuestions questions) `shouldSatisfy` isLeft
         request <- right (nativeSystemOneRequest model rawState questions [] Nothing)
         let operation = prepareNativeSystemOne Nothing request
-        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+        checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone"
           (JSONBytes ("{\"model\":\"fixture\",\"state\":\"x\",\"questions\":" <> LBS.fromStrict questions <> "}"))
         body <- right (singleResponse operation 200)
         reply <- right (interpretBody body response)
@@ -353,7 +353,7 @@ main = hspec $ do
         (const () <$> parseQuestions questions) `shouldSatisfy` isLeft
         request <- right (nativeSystemOneRequest model "null" questions [] Nothing)
         let operation = prepareNativeSystemOne Nothing request
-        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+        checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone"
           (JSONBytes ("{\"model\":\"fixture\",\"state\":null,\"questions\":" <> LBS.fromStrict questions <> "}"))
         body <- right (singleResponse operation 200)
         reply <- right (interpretBody body wire)
@@ -385,7 +385,7 @@ main = hspec $ do
         (const () <$> parseStateJSON state) `shouldSatisfy` isLeft
         request <- right (nativeSystemOneRequest model state questions [] Nothing)
         let operation = prepareNativeSystemOne Nothing request
-        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone" (JSONBytes
+        checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone" (JSONBytes
           ("{\"model\":\"fixture\",\"state\":" <> LBS.fromStrict state <> ",\"questions\":" <> LBS.fromStrict questions <> "}"))
         body <- right (singleResponse operation 200)
         reply <- right (interpretBody body response)
@@ -406,7 +406,7 @@ main = hspec $ do
       (const () <$> parseQuestions rawQuestions) `shouldSatisfy` isLeft
       request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
       let operation = prepareNativeSystemOne Nothing request
-      checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+      checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone"
         (JSONBytes ("{\"model\":\"fixture\",\"state\":\"state\",\"questions\":" <> LBS.fromStrict rawQuestions <> "}"))
       body <- right (singleResponse operation 200)
       reply <- right (interpretBody body replyWire)
@@ -432,7 +432,7 @@ main = hspec $ do
       native <- right (nativeSystemOneRequest model "\"text\"" rawQuestions [] Nothing)
       forM_ [native, nativeSystemOneFromRequest (mkSystemOneRequest model state questions [] Nothing)] $ \request -> do
         let operation = prepareNativeSystemOne Nothing request
-        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+        checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone"
           (JSONBytes ("{\"model\":\"fixture\",\"state\":\"text\",\"questions\":" <> LBS.fromStrict rawQuestions <> "}"))
         body <- right (singleResponse operation 200)
         reply <- right (interpretBody body tied)
@@ -456,7 +456,7 @@ main = hspec $ do
         let questions = rawQuestions criteria
         request <- right (nativeSystemOneRequest model "\"state\"" questions [] Nothing)
         let operation = prepareNativeSystemOne Nothing request
-        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+        checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone"
           (JSONBytes ("{\"model\":\"fixture\",\"state\":\"state\",\"questions\":" <> LBS.fromStrict questions <> "}"))
         body <- right (singleResponse operation 200)
         reply <- right (interpretBody body replyWire)
@@ -545,7 +545,7 @@ main = hspec $ do
             <> "\"confidence\":1}},\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
       request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
       let operation = prepareNativeSystemOne Nothing request
-      checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+      checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone"
         (JSONBytes ("{\"model\":\"fixture\",\"state\":\"state\",\"questions\":" <> LBS.fromStrict rawQuestions <> "}"))
       body <- right (singleResponse operation 200)
       forM_ [("{\"0\":\"low\",\"1\":\"high\"}", ["low", "high"]),
@@ -600,7 +600,7 @@ main = hspec $ do
         (const () <$> parseQuestions legacyQuestions) `shouldSatisfy` isLeft
       request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
       let operation = prepareNativeSystemOne Nothing request
-      checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+      checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/v1/systemone"
         (JSONBytes ("{\"model\":\"fixture\",\"state\":\"state\",\"questions\":" <> LBS.fromStrict rawQuestions <> "}"))
       body <- right (singleResponse operation 200)
       reply <- right (interpretBody body (response "1e1"))
@@ -683,10 +683,10 @@ main = hspec $ do
           generateStream = prepareGenerateStream ConfiguredServer generate
           chatPrefix = "{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}],\"stream\":"
           genPrefix = "{\"model\":\"fixture\",\"prompt\":\"Say hello\",\"system\":\"\",\"stream\":"
-      checkJSON (singleRequest chatSingle) ConfiguredServer "/api/chat" (JSONBytes (chatPrefix <> "false}"))
-      checkJSON (streamRequest chatStream) OllamaCloud "/api/chat" (JSONBytes (chatPrefix <> "true}"))
-      checkJSON (singleRequest generateSingle) OllamaCloud "/api/generate" (JSONBytes (genPrefix <> "false}"))
-      checkJSON (streamRequest generateStream) ConfiguredServer "/api/generate" (JSONBytes (genPrefix <> "true}"))
+      checkJSON (singleRequest chatSingle) ConfiguredServer ConfiguredByExecutor "/api/chat" (JSONBytes (chatPrefix <> "false}"))
+      checkJSON (streamRequest chatStream) OllamaCloud DirectCloudBearer "/api/chat" (JSONBytes (chatPrefix <> "true}"))
+      checkJSON (singleRequest generateSingle) OllamaCloud DirectCloudBearer "/api/generate" (JSONBytes (genPrefix <> "false}"))
+      checkJSON (streamRequest generateStream) ConfiguredServer ConfiguredByExecutor "/api/generate" (JSONBytes (genPrefix <> "true}"))
 
       (const () <$> singleResponse generateSingle 404) `shouldBe` Left (UnexpectedStatus 404)
       (const () <$> streamResponse chatStream 201) `shouldBe` Left (UnexpectedStatus 201)
@@ -826,6 +826,45 @@ main = hspec $ do
       generateThinking (finalOutput genFinal) `shouldBe` Just "plan"
       map toolCallName (generateToolCalls (finalOutput genFinal)) `shouldBe` ["lookup"]
       map (tokenText . generatedToken) (generateLogprobs (finalOutput genFinal)) `shouldBe` ["token"]
+
+    it "keeps distinct tool calls paired with their original arguments and diagnostics" $ do
+      model <- fixtureModel
+      let chat = chatInput model [] defaultChatOptions
+          generate = generateInput model "prompt" "" defaultGenerateOptions
+          firstArgs = "{ \"z\":-0.00E+01, \"a\":2 }"
+          secondArgs = "{\"a\":1e-2,\"z\":[0,-0]}"
+          calls = "[{\"id\":\"first\",\"funct\\u0069on\":{\"index\":5,\"name\":\"read\","
+            <> "\"argu\\u006dents\":" <> firstArgs <> "}},"
+            <> "{\"function\":{\"index\":1,\"name\":\"write\",\"arguments\":" <> secondArgs <> "}}]"
+          chatReply items = "{\"mess\\u0061ge\":{\"role\":\"assistant\",\"tool_\\u0063alls\":" <> items <> "},\"done\":true}"
+          generateReply items = "{\"done\":true,\"tool_\\u0063alls\":" <> items <> "}"
+      chatBody <- right (singleResponse (prepareChat ConfiguredServer chat) 200)
+      generateBody <- right (singleResponse (prepareGenerate ConfiguredServer generate) 200)
+      let decodeChatCalls = fmap (chatToolCalls . finalMessage) . interpretBody chatBody . chatReply
+          decodeGenerateCalls = fmap (generateToolCalls . finalOutput) . interpretBody generateBody . generateReply
+      forM_ [decodeChatCalls, decodeGenerateCalls] $ \decode -> do
+        decoded <- right (decode calls)
+        map (\call -> (toolCallId call, toolCallIndex call, toolCallName call)) decoded
+          `shouldBe` [(Just "first", Just 5, "read"), (Nothing, Just 1, "write")]
+        let history = Message Assistant "" Nothing [] decoded Nothing
+        snd (singleRequest (prepareChat ConfiguredServer (chatInput model [history] defaultChatOptions)))
+          `shouldBe` JSONBytes
+            ("{\"model\":\"fixture\",\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+              <> "{\"id\":\"first\",\"function\":{\"index\":5,\"name\":\"read\",\"arguments\":"
+              <> LBS.fromStrict firstArgs <> "}},{\"function\":{\"index\":1,\"name\":\"write\",\"arguments\":"
+              <> LBS.fromStrict secondArgs <> "}}]}],\"stream\":false}")
+        fmap length (decode "[]") `shouldBe` Right 0
+        forM_
+          [ ("null", "Error in $: expected a tool call array")
+          , ("[0,{}]", "Error in $: parsing tool call failed, expected Object, but encountered Number")
+          , ("[{},0]", "Error in $: key \"function\" not found")
+          , ("[{\"function\":{\"name\":\"read\"}}]", "Error in $: missing expected JSON member")
+          , ("[{\"function\":{\"name\":\"read\",\"arguments\":[]}}]", "Error in $: expected a JSON object")
+          , ("[0,{\"function\":{},\"funct\\u0069on\":{}}]", "duplicate JSON key: \"function\"")
+          , ("[{\"function\":{\"name\":\"read\",\"arguments\":{},\"argu\\u006dents\":{}}}]",
+              "duplicate JSON key: \"arguments\"")
+          ] $ \(wire, diagnostic) ->
+            fmap length (decode wire) `shouldBe` Left (MalformedResponse diagnostic)
 
     it "distinguishes incomplete, missing, malformed, mixed and provider failures" $ do
       model <- fixtureModel
@@ -1090,10 +1129,10 @@ main = hspec $ do
       model <- fixtureModel
       hello <- just (nonEmptyText "hello")
       scalar <- right (embedInput model (TextInput (TextOne hello)) defaultEmbedOptions >>= prepareEmbed (PortableEmbed OllamaCloud))
-      checkJSON (singleRequest scalar) OllamaCloud "/api/embed" (JSONBytes "{\"model\":\"fixture\",\"input\":\"hello\"}")
+      checkJSON (singleRequest scalar) OllamaCloud DirectCloudBearer "/api/embed" (JSONBytes "{\"model\":\"fixture\",\"input\":\"hello\"}")
       batch <- right (embedInput model (TextInput (TextBatch ("hello" :| [""])))
         (defaultEmbedOptions {embedTruncate = Just False, embedDimensions = Just 1}) >>= prepareEmbed (PortableEmbed ConfiguredServer))
-      checkJSON (singleRequest batch) ConfiguredServer "/api/embed"
+      checkJSON (singleRequest batch) ConfiguredServer ConfiguredByExecutor "/api/embed"
         (JSONBytes "{\"model\":\"fixture\",\"input\":[\"hello\",\"\"],\"truncate\":false,\"dimensions\":1}")
       scalarBody <- right (singleResponse scalar 200)
       batchBody <- right (singleResponse batch 200)
@@ -1124,7 +1163,7 @@ main = hspec $ do
       mixed <- right (request (MediaBatch (EmbedText "q" :| [EmbedMedia item])))
       (const () <$> prepareEmbed portable mixed) `shouldBe` Left (UnsupportedEmbedInput portable)
       prepared <- right (prepareEmbed local mixed)
-      checkJSON (singleRequest prepared) ConfiguredServer "/api/embed"
+      checkJSON (singleRequest prepared) ConfiguredServer ConfiguredByExecutor "/api/embed"
         (JSONBytes "{\"model\":\"fixture\",\"input\":[\"q\",{\"text\":\"q\",\"image\":\"AA==\",\"audio\":\"AQ==\"}]}")
       mixedBody <- right (singleResponse prepared 200)
       fmap (vectors . replyValue) (interpretBody mixedBody "{\"embeddings\":[[0.25],[-0.5]]}") `shouldBe` Right [[0.25],[-0.5]]
@@ -1142,6 +1181,21 @@ main = hspec $ do
       (const () <$> embedInput model EmptyBatch (defaultEmbedOptions {embedDimensions = Just 0}))
         `shouldBe` Left (NonPositiveDimensions 0)
 
+    it "omits empty media fields and keeps whitespace-only text" $ do
+      model <- fixtureModel
+      forM_ [(Nothing, Nothing, Nothing), (Just "", Just "", Just "")] $ \(text, image, audio) ->
+        (mediaItemFields <$> mediaItem text image audio) `shouldBe` Left EmptyMediaItem
+      forM_
+        [ ((Just " ", Just "", Just ""), (Just " ", Nothing, Nothing), "{\"text\":\" \"}")
+        , ((Just "", Just "\NUL", Nothing), (Nothing, Just "\NUL", Nothing), "{\"image\":\"AA==\"}")
+        , ((Nothing, Just "", Just "\SOH"), (Nothing, Nothing, Just "\SOH"), "{\"audio\":\"AQ==\"}")
+        ] $ \((text, image, audio), fields, bytes) -> do
+          item <- right (mediaItem text image audio)
+          mediaItemFields item `shouldBe` fields
+          operation <- right (embedInput model (MediaOne item) defaultEmbedOptions >>= prepareEmbed LocalEmbedExtensions)
+          checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/api/embed"
+            (JSONBytes ("{\"model\":\"fixture\",\"input\":" <> bytes <> "}"))
+
   describe "prepared legacy embeddings" $ do
     it "encodes exactly one explicit prompt with the pinned field order and omission rules" $ do
       model <- fixtureModel
@@ -1150,7 +1204,7 @@ main = hspec $ do
       let request = LegacyEmbeddingsRequest model (Just "variant") "" Nothing Nothing
           plain = request {legacyEmbeddingsRunner = Nothing}
           check input = checkJSON (singleRequest (prepareLegacyEmbeddings input))
-            ConfiguredServer "/api/embeddings" . JSONBytes
+            ConfiguredServer ConfiguredByExecutor "/api/embeddings" . JSONBytes
       check plain "{\"model\":\"fixture\",\"prompt\":\"\",\"options\":null}"
       check (plain {legacyEmbeddingsRunner = Just "", legacyEmbeddingsOptions = Just emptyOptions})
         "{\"model\":\"fixture\",\"prompt\":\"\",\"options\":{}}"
@@ -1319,9 +1373,9 @@ main = hspec $ do
       let base = defaultShowInput model False
           selected = prepareShow (base {showSelection = SelectRunner "mlx", showVerbose = True,
             showSystemOverride = Just "override", showOptions = Just options})
-      checkJSON (singleRequest (prepareShow base)) ConfiguredServer "/api/show"
+      checkJSON (singleRequest (prepareShow base)) ConfiguredServer ConfiguredByExecutor "/api/show"
         (JSONBytes "{\"model\":\"fixture\",\"verbose\":false}")
-      checkJSON (singleRequest selected) ConfiguredServer "/api/show"
+      checkJSON (singleRequest selected) ConfiguredServer ConfiguredByExecutor "/api/show"
         (JSONBytes ("{\"model\":\"fixture\",\"verbose\":true,\"runner\":\"mlx\",\"system\":\"override\","
           <> "\"options\":{ \"num_ctx\":-0.00E+02 }}"))
       showBody <- right (singleResponse selected 200)
@@ -1356,7 +1410,7 @@ main = hspec $ do
             <> "\"details\":{\"runner\":\"mlx\",\"context_length\":4096},\"capabilities\":[\"completion\"],"
             <> "\"manifests\":[{\"runner\":\"mlx\",\"selected\":true},{\"runner\":\"ggml\"}]},"
             <> "{\"runner\":\"ggml\",\"modelfile\":\"FROM other\",\"model_info\":null}]}"
-      checkJSON (singleRequest operation) ConfiguredServer "/api/show"
+      checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/api/show"
         (JSONBytes "{\"model\":\"fixture\",\"verbose\":false,\"all_manifests\":true}")
       showBody <- right (singleResponse operation 200)
       result <- right (interpretBody showBody raw)
@@ -1391,7 +1445,7 @@ main = hspec $ do
             ] $ \reference -> do
         model <- just (mkModel reference)
         let operation = prepareShow ((defaultShowInput model False) {showSelection = AllManifests})
-        checkJSON (singleRequest operation) ConfiguredServer "/api/show" $ JSONBytes
+        checkJSON (singleRequest operation) ConfiguredServer ConfiguredByExecutor "/api/show" $ JSONBytes
           ("{\"model\":\"" <> LBS.fromStrict (Text.encodeUtf8 reference)
             <> "\",\"verbose\":false,\"all_manifests\":true}")
         showBody <- right (singleResponse operation 200)
@@ -1420,8 +1474,8 @@ main = hspec $ do
         , ("/api/pull", "{\"model\":\"fixture\",\"runner\":\"mlx\",\"stream\":", "}", preparePull pull, preparePullStream pull)
         , ("/api/push", "{\"insecure\":true,\"model\":\"fixture\",\"stream\":", "}", preparePush push, preparePushStream push)
         ] $ \(path, prefix, suffix, single, stream) -> do
-          checkJSON (singleRequest single) ConfiguredServer path (JSONBytes (prefix <> "false" <> suffix))
-          checkJSON (streamRequest stream) ConfiguredServer path (JSONBytes (prefix <> "true" <> suffix))
+          checkJSON (singleRequest single) ConfiguredServer ConfiguredByExecutor path (JSONBytes (prefix <> "false" <> suffix))
+          checkJSON (streamRequest stream) ConfiguredServer ConfiguredByExecutor path (JSONBytes (prefix <> "true" <> suffix))
           (const () <$> streamResponse stream 201) `shouldBe` Left (UnexpectedStatus 201)
           body <- right (singleResponse single 200)
           interpretBody body progress `shouldBe` Left IncompleteSingle
@@ -1439,6 +1493,9 @@ main = hspec $ do
           case decode success of
             Right (Terminal reply) -> replyBytes reply `shouldBe` success
             other -> expectationFailure ("expected terminal, got " <> show other)
+          case decode "{\"status\":\"Success\"}" of
+            Right (Progress reply) -> progressStatus (replyValue reply) `shouldBe` "Success"
+            other -> expectationFailure ("expected case-sensitive progress, got " <> show other)
 
     it "stops pull framing on the first terminal record or caller stop" $ do
       model <- fixtureModel
@@ -1466,7 +1523,7 @@ main = hspec $ do
       delete <- prepareDelete <$> just (mkDeleteRequest "fixture")
       let copy = prepareCopy (CopyRequest model target)
           (request, bytes) = singleRequest delete
-      checkJSON (singleRequest copy) ConfiguredServer "/api/copy"
+      checkJSON (singleRequest copy) ConfiguredServer ConfiguredByExecutor "/api/copy"
         (JSONBytes "{\"destination\":\"target\",\"source\":\"fixture\"}")
       (requestMethod request, requestPath request, requestQuery request, requestDestination request,
         requestContentType request, bytes)
@@ -1498,9 +1555,8 @@ main = hspec $ do
           cloud = prepareSystemOne OllamaCloud (request questions)
           expected = JSONBytes ("{\"model\":\"fixture\",\"state\":\"fixture state\",\"questions\":"
             <> LBS.fromStrict questionBytes <> "}")
-      checkJSON (singleRequest local) ConfiguredServer "/v1/systemone" expected
-      checkJSON (singleRequest cloud) OllamaCloud "/v1/systemone" expected
-      requestIdentity (fst (singleRequest cloud)) `shouldBe` DirectCloudBearer
+      checkJSON (singleRequest local) ConfiguredServer ConfiguredByExecutor "/v1/systemone" expected
+      checkJSON (singleRequest cloud) OllamaCloud DirectCloudBearer "/v1/systemone" expected
       body <- right (singleResponse local 200)
       response <- right (interpretBody body raw)
       map fst (systemOneAnswers response) `shouldBe` ["rating", "selection"]
@@ -1591,10 +1647,8 @@ main = hspec $ do
           cloudBalance = prepareBalance OllamaCloud
       checkGet (singleRequest localBalance) ConfiguredServer SignedInServerAccount "/api/balance" ""
       checkGet (singleRequest cloudBalance) OllamaCloud DirectCloudBearer "/api/balance" ""
-      checkJSON (singleRequest search) OllamaCloud "/api/web_search" (JSONBytes "{\"max_results\":2,\"query\":\"fixture\"}")
-      checkJSON (singleRequest fetch) OllamaCloud "/api/web_fetch" (JSONBytes "{\"url\":\"https://example.com/hello\"}")
-      requestIdentity (fst (singleRequest search)) `shouldBe` DirectCloudBearer
-      requestIdentity (fst (singleRequest fetch)) `shouldBe` DirectCloudBearer
+      checkJSON (singleRequest search) OllamaCloud DirectCloudBearer "/api/web_search" (JSONBytes "{\"max_results\":2,\"query\":\"fixture\"}")
+      checkJSON (singleRequest fetch) OllamaCloud DirectCloudBearer "/api/web_fetch" (JSONBytes "{\"url\":\"https://example.com/hello\"}")
       balanceBody <- right (singleResponse cloudBalance 200)
       searchBody <- right (singleResponse search 200)
       fetchBody <- right (singleResponse fetch 200)
@@ -1655,9 +1709,9 @@ main = hspec $ do
       fetch <- right (mkFetchRequest "https://example.test/page")
       let localSearch = prepareWebSearchExperimental search
           localFetch = prepareWebFetchExperimental fetch
-      checkJSON (singleRequest localSearch) ConfiguredServer "/api/experimental/web_search"
+      checkJSON (singleRequest localSearch) ConfiguredServer SignedInServerAccount "/api/experimental/web_search"
         (JSONBytes "{\"max_results\":2,\"query\":\"fixture\"}")
-      checkJSON (singleRequest localFetch) ConfiguredServer "/api/experimental/web_fetch"
+      checkJSON (singleRequest localFetch) ConfiguredServer SignedInServerAccount "/api/experimental/web_fetch"
         (JSONBytes "{\"url\":\"https://example.test/page\"}")
       snd (singleRequest (prepareWebSearchExperimental defaultSearch)) `shouldBe` JSONBytes "{\"query\":\"fixture\"}"
       forM_ [(singleRequest localSearch, singleRequest (prepareWebSearch search)),
@@ -1796,11 +1850,11 @@ checkOnly200 :: PreparedSingle a -> Expectation
 checkOnly200 operation = forM_ [199, 201, 204, 299, 300, 401, 404, 500] $ \status ->
   (const () <$> singleResponse operation status) `shouldBe` Left (UnexpectedStatus status)
 
-checkJSON :: (RequestHead, BodyBytes) -> Destination -> ByteString -> BodyBytes -> Expectation
-checkJSON (request, body) destination path bytes =
+checkJSON :: (RequestHead, BodyBytes) -> Destination -> RequestIdentity -> ByteString -> BodyBytes -> Expectation
+checkJSON (request, body) destination identity path bytes =
   (requestMethod request, requestPath request, requestQuery request,
-    requestDestination request, requestContentType request, body)
-    `shouldBe` ("POST", path, "", destination, Just "application/json", bytes)
+    requestDestination request, requestIdentity request, requestContentType request, body)
+    `shouldBe` ("POST", path, "", destination, identity, Just "application/json", bytes)
 
 fixtureModel :: IO Model
 fixtureModel = just (mkModel "fixture")

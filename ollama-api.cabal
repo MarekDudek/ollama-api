@@ -68,7 +68,7 @@ library
   ghc-options: -Wall -Wcompat
   build-depends:
       aeson >=2.2 && <3
-    , base >=4.14 && <5
+    , base >=4.20 && <5
     , base64-bytestring >=1.2 && <2
     , bytestring >=0.12 && <1
     , network-uri >=2.6 && <3
@@ -87,7 +87,7 @@ test-suite ollama-api-native-test
   ghc-options: -Wall -Wcompat
   build-depends:
       aeson >=2.2 && <3
-    , base >=4.14 && <5
+    , base >=4.20 && <5
     , bytestring >=0.12 && <1
     , hspec ==2.*
     , ollama-api
@@ -103,7 +103,7 @@ test-suite ollama-api-test
   build-depends:
       QuickCheck ==2.15.0.1
     , aeson >=2.2 && <3
-    , base >=4.14 && <5
+    , base >=4.20 && <5
     , bytestring >=0.12 && <1
     , hspec ==2.*
     , ollama-api
