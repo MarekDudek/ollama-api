@@ -10,6 +10,7 @@ module Ollama.Internal.NativeModels
   , ShowDiscoveryResult (..), ShowDiscoveryDescription (..), ShowDiscoveryManifest (..)
   , DiscoveryThinking (..), ThinkingMode (..)
   , decodeTagsDiscovery, decodeShowDiscovery
+  , NativeTag (..), NativeRunningModel (..), decodeNativeTags, decodeNativePS
   ) where
 
 import Data.Aeson (FromJSON (parseJSON), Key, Object, Value (Bool, Null, String), withObject, (.:), (.:?))
@@ -25,7 +26,7 @@ import Data.Word (Word64)
 import Ollama.GenerationFields (field, optional)
 import Ollama.JSON (CheckedObject, objectEncoding)
 import Ollama.Model (Model, modelText)
-import Ollama.Models (ModelDetails (..))
+import Ollama.Models (AvailableModel, ModelDetails (..), RunningModel)
 import Ollama.Reply (FixedFields (..), ReplyDecoder, decodeReply, nonnegative)
 import qualified Ollama.Reply as Reply (optional)
 import Prelude
@@ -168,9 +169,7 @@ showDescriptionFields extraFields = FixedFields
     , "template_source", "remote_model", "remote_host", "model_info", "projector_info"
     , "capabilities", "voices", "modified_at", "requires"
     ])
-  [ ("details", FixedFields
-      ["parent_model", "format", "family", "families", "parameter_size", "quantization_level",
-       "context_length", "embedding_length", "runner"] [])
+  [ ("details", fullDetailFields)
   , ("messages", FixedFields ["role", "content"] [])
   , ("tensors", FixedFields ["name", "type", "shape"] [])
   , ("thinking", FixedFields ["values", "default"] [])
@@ -189,6 +188,47 @@ parseManifest :: Value -> Parser ShowManifest
 parseManifest = withObject "manifest summary" $ \o -> ShowManifest
   <$> Reply.optional o "digest" <*> Reply.optional o "runner"
   <*> Reply.optional o "format" <*> Reply.optional o "selected"
+
+-- | Inventory data with the manifest details and advertised capabilities.
+data NativeTag = NativeTag
+  { nativeTagModel :: AvailableModel
+  , nativeTagDetails :: Maybe ShowDetails
+  , nativeTagCapabilities :: Maybe [Text]
+  }
+  deriving (Eq, Show)
+
+-- | Runtime data with the runner that serves the model.
+data NativeRunningModel = NativeRunningModel
+  { nativeRunningModel :: RunningModel
+  , nativeRunningRunner :: Maybe Text
+  , nativeRunningDetails :: Maybe ShowDetails
+  }
+  deriving (Eq, Show)
+
+decodeNativeTags :: ReplyDecoder [NativeTag]
+decodeNativeTags = decodeReply (modelInventoryFields ["modified_at", "remote_model", "remote_host", "capabilities"])
+  (\o -> traverse parseTag =<< o .: "models")
+  where
+    parseTag value = withObject "inventory entry" (\o ->
+      NativeTag <$> parseJSON value <*> (traverse parseDetails =<< o .:? "details")
+        <*> o .:? "capabilities") value
+
+decodeNativePS :: ReplyDecoder [NativeRunningModel]
+decodeNativePS = decodeReply (modelInventoryFields ["expires_at", "size_vram", "context_length", "runner"])
+  (\o -> traverse parseRunning =<< o .: "models")
+  where
+    parseRunning value = withObject "running model" (\o ->
+      NativeRunningModel <$> parseJSON value <*> o .:? "runner"
+        <*> (traverse parseDetails =<< o .:? "details")) value
+
+modelInventoryFields :: [Key] -> FixedFields
+modelInventoryFields extra = FixedFields [] [("models", FixedFields
+  (["name", "model", "size", "digest"] <> extra) [("details", fullDetailFields)])]
+
+fullDetailFields :: FixedFields
+fullDetailFields = FixedFields
+  ["parent_model", "format", "family", "families", "parameter_size", "quantization_level",
+   "context_length", "embedding_length", "runner"] []
 
 -- | State of an optional provider field whose validity matters independently.
 data DiscoveryField a

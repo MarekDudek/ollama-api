@@ -53,6 +53,7 @@ library:
     - Ollama.Internal.CheckedJSON
     - Ollama.Internal.JSONEndpoint
     - Ollama.Internal.ExactJSON
+    - Ollama.Internal.NativeDecision
     - Ollama.Internal.NativeInference
     - Ollama.Internal.NativeModels
   dependencies:
@@ -71,6 +72,7 @@ tests:
       - DiscoveryChecks
     dependencies:
       - ollama-api
+      - aeson >= 2.2 && < 3
       - bytestring >= 0.12 && < 1
       - hspec >= 2 && < 3
       - text >= 2.1 && < 3

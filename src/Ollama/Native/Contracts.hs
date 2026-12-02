@@ -11,20 +11,23 @@ module Ollama.Native.Contracts
   , CheckedObject, validateObject
   , Reply, replyBytes, replyValue, replyDocument, replyFields
   , RequestFormat (..), KeepAlive (..), Logprobs (..), Logprob (..), TokenProbability (..)
-  , Destination (..), InputError (..), ProtocolError (..), UnexpectedStatus (..)
+  , Destination (..), InputError (..), ProtocolError (..), UnexpectedStatus (..), NativeError (..)
   , NonEmptyText, nonEmptyText, nonEmptyTextValue, ThinkSetting (..)
-  , Message (..), Role (..), ToolDefinition (..), ToolCall (..), ToolResultRef (..)
+  , Message (..), Role (..), ToolDefinition (..), NativeToolDefinition (..), NativeToolFunction (..)
+  , ToolCall (..), ToolResultRef (..)
   , userMessage
   , InferenceOptions (..), defaultInferenceOptions
+  , InferenceControls (..), defaultInferenceControls, InferenceReply (..)
   , ChatOptions (..), defaultChatOptions, ChatInput, chatInput, chatInputFields
   , GenerateOptions (..), defaultGenerateOptions, GenerateInput, generateInput, generateInputFields
-  , ChatPart (..), ChatFinal (..), GeneratePart (..), GenerateFinal (..), Metrics (..)
+  , ChatPart (..), ChatFinal (..), GeneratePart (..), GenerateFinal (..), NativeGenerateFinal (..), Metrics (..)
   , TextInputs (..), EmbedInput (..), EmbedItem (..), EmbedTarget (..)
   , MediaItem, mediaItem, mediaItemFields
   , EmbedOptions (..), defaultEmbedOptions, EmbedRequest, embedInput, embedRequestFields
   , Embeddings (..), EmbedMetrics (..)
   , LegacyEmbeddingsRequest (..), LegacyEmbeddings (..)
   , AvailableModel (..), RunningModel (..), ModelDetails (..), ServerVersion (..)
+  , NativeTag (..), NativeRunningModel (..)
   , ServerReadiness (..), ServerStatus (..), CloudStatus (..)
   , ShowInput (..), ShowSelection (..), defaultShowInput
   , ShowResult (..), ShowDescription (..), ShowDetails (..), ShowManifest (..)
@@ -36,6 +39,8 @@ module Ollama.Native.Contracts
   , Progress, progressStatus, progressDigest, progressTotal, progressCompleted
   , CopyRequest (..), CopyStatus (..), DeleteRequest, mkDeleteRequest
   , SystemOneRequest, mkSystemOneRequest, SystemOneResponse (..), Answer (..)
+  , NativeSystemOneRequest, NativeSystemOneReply (..), NativeSystemOneAnswer (..)
+  , nativeSystemOneRequest, nativeSystemOneFromRequest
   , Questions, Question (..), parseQuestions, State, mkState, parseStateJSON
   , Media, encodeMedia, SystemOneKeepAlive
   , UsageQuery (..), UsageRange (..), UsageScope (..), Usage (..)
@@ -47,6 +52,7 @@ module Ollama.Native.Contracts
   , RequestIdentity (..)
   ) where
 
+import Data.Aeson (Value)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS (null)
 import Data.Int (Int64)
@@ -61,8 +67,12 @@ import Ollama.Account
 import Ollama.BlobDigest (BlobDigest, BlobPresence (..), BlobUpload (..), blobDigestText, parseBlobDigest)
 import Ollama.Delete (DeleteRequest, mkDeleteRequest)
 import Ollama.GenerationFields (KeepAlive (..), Logprob (..), Logprobs (..), RequestFormat (..), TokenProbability (..))
+import Ollama.Internal.NativeDecision
+  ( NativeSystemOneRequest, NativeSystemOneReply (..), NativeSystemOneAnswer (..)
+  , nativeSystemOneRequest, nativeSystemOneFromRequest
+  )
 import Ollama.Internal.NativeModels
-  ( DiscoveryField (..), DiscoveryThinking (..)
+  ( DiscoveryField (..), DiscoveryThinking (..), NativeRunningModel (..), NativeTag (..)
   , ShowDescription (..), ShowDetails (..), ShowInput (..), ShowManifest (..), ShowManifestDescription (..)
   , ShowDiscoveryDescription (..), ShowDiscoveryManifest (..), ShowDiscoveryResult (..)
   , ShowManifestsResult (..), ShowResult (..), ShowSelection (..), TagDiscovery (..), ThinkingMode (..)
@@ -195,6 +205,16 @@ data ProtocolError
 newtype UnexpectedStatus = UnexpectedStatus { statusCode :: Int }
   deriving (Eq, Show)
 
+-- | Native Ollama error envelope. The status code and text are present in
+-- the remote-model @StatusError@ form. The transport status is separate.
+data NativeError = NativeError
+  { nativeErrorMessage :: Text
+  , nativeErrorStatus :: Maybe Int
+  , nativeErrorStatusText :: Maybe Text
+  , nativeErrorSigninUrl :: Maybe Text
+  }
+  deriving (Eq, Show)
+
 newtype NonEmptyText = NonEmptyText Text
   deriving (Eq, Show)
 
@@ -216,6 +236,24 @@ data ToolDefinition = ToolDefinition
   { toolName :: NonEmptyText
   , toolDescription :: Maybe Text
   , toolParameters :: CheckedObject
+  }
+
+-- | A tool declaration for configured-server Chat. Model templates can read
+-- the outer type and any JSON value in @items@. 'Nothing' omits the
+-- corresponding member, including @function@ for a template-only tool.
+data NativeToolDefinition = NativeToolDefinition
+  { nativeToolType :: Text
+  , nativeToolItems :: Maybe Value
+  , nativeToolFunction :: Maybe NativeToolFunction
+  }
+
+-- | An optional @function@ object for a native Chat tool. 'Nothing' omits
+-- a member. An explicitly empty name is sent as @"name":""@. The pinned
+-- server exposes an empty name to Go chat templates in either case.
+data NativeToolFunction = NativeToolFunction
+  { nativeToolFunctionName :: Maybe Text
+  , nativeToolFunctionDescription :: Maybe Text
+  , nativeToolFunctionParameters :: Maybe CheckedObject
   }
 
 data ToolCall = ToolCall
@@ -255,6 +293,28 @@ data InferenceOptions = InferenceOptions
 
 defaultInferenceOptions :: InferenceOptions
 defaultInferenceOptions = InferenceOptions Nothing Nothing Nothing Nothing Nothing
+
+-- | Opt-in top-level controls for inference on the configured server. A
+-- missing boolean uses the server default. Runner selection depends on the
+-- model's manifests and is cleared by the pinned cloud forwarding branches.
+data InferenceControls = InferenceControls
+  { inferenceRunner :: Maybe NonEmptyText
+  , inferenceTruncate :: Maybe Bool
+  , inferenceShift :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+defaultInferenceControls :: InferenceControls
+defaultInferenceControls = InferenceControls Nothing Nothing Nothing
+
+-- | One inference result with the wire identity and timestamp of that record.
+data InferenceReply a = InferenceReply
+  { inferenceReplyValue :: a
+  , inferenceReplyModel :: Maybe Text
+  , inferenceReplyCreatedAt :: Maybe Text
+  , inferenceRemoteModel :: Maybe Text
+  , inferenceRemoteHost :: Maybe Text
+  }
 
 data ChatOptions = ChatOptions
   { chatInferenceOptions :: InferenceOptions
@@ -317,6 +377,14 @@ data ChatFinal = ChatFinal { finalMessage :: ChatPart, chatMetrics :: Metrics }
 -- | The complete single Generate reply or the terminal delta of a stream,
 -- with optional inference metrics. Append a streamed 'finalOutput' once.
 data GenerateFinal = GenerateFinal { finalOutput :: GeneratePart, generateMetrics :: Metrics }
+
+-- | Configured-server Generate completion and its deprecated continuation
+-- token vector. Local raw generation does not emit a context. 'Nothing'
+-- denotes an absent field and 'Just' @[]@ denotes an explicit empty array.
+data NativeGenerateFinal = NativeGenerateFinal
+  { nativeGenerateCompletion :: GenerateFinal
+  , generateContext :: Maybe [Int64]
+  }
 
 -- | Optional inference metadata. Durations are integer nanoseconds.
 data Metrics = Metrics

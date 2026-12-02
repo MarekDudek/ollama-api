@@ -60,6 +60,7 @@ library
       Ollama.Internal.CheckedJSON
       Ollama.Internal.JSONEndpoint
       Ollama.Internal.ExactJSON
+      Ollama.Internal.NativeDecision
       Ollama.Internal.NativeInference
       Ollama.Internal.NativeModels
   hs-source-dirs:
@@ -85,7 +86,8 @@ test-suite ollama-api-native-test
       test
   ghc-options: -Wall -Wcompat
   build-depends:
-      base >=4.14 && <5
+      aeson >=2.2 && <3
+    , base >=4.14 && <5
     , bytestring >=0.12 && <1
     , hspec ==2.*
     , ollama-api

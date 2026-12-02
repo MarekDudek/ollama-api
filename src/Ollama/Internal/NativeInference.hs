@@ -1,7 +1,9 @@
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Ollama.Internal.NativeInference (encodeChat, encodeGenerate, decodeChat, decodeGenerate) where
+module Ollama.Internal.NativeInference
+  ( encodeChat, encodeGenerate, decodeChat, decodeGenerate, decodeChatReply, decodeGenerateReply
+  ) where
 
 import Control.Monad (unless, when)
 import Data.Aeson (Key, Object, Value, withObject, (.:), (.:!))
@@ -15,6 +17,7 @@ import qualified Data.ByteString as BS (copy, drop, length, take)
 import qualified Data.ByteString.Base64 as Base64 (encode)
 import qualified Data.ByteString.Char8 as Char8 (dropWhile, uncons)
 import qualified Data.ByteString.Lazy as LBS (ByteString)
+import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import Data.Scientific (coefficient, toRealFloat)
 import Data.Text (Text)
@@ -32,7 +35,9 @@ import Ollama.Internal.ExactJSON (decodeExact)
 import Ollama.JSON (jsonSpace, objectEncoding, validateObject)
 import Ollama.Native.Contracts
   ( ChatInput, ChatOptions (..), ChatPart (..), GenerateInput, GenerateOptions (..), GeneratePart (..)
-  , InferenceOptions (..), Logprob (..), Message (..), Metrics (..), ProtocolError (..)
+  , InferenceControls (..), InferenceOptions (..), InferenceReply (..)
+  , Logprob (..), Message (..), Metrics (..), NativeToolDefinition (..), NativeToolFunction (..)
+  , NonEmptyText, ProtocolError (..)
   , Role (..), ThinkSetting (..), TokenProbability (..), ToolCall (..), ToolDefinition (..), ToolResultRef (..)
   , chatInputFields, generateInputFields, modelText, nonEmptyTextValue
   )
@@ -43,20 +48,22 @@ import Prelude
   , ($), (&&), (||), (.), (==), (/=), (>), (>=), (<=), (-), (<>), (<$>), (<*>), (=<<), (>>=)
   )
 
-encodeChat :: Bool -> ChatInput -> LBS.ByteString
-encodeChat streaming input = jsonObject $
+encodeChat :: Bool -> InferenceControls -> Maybe [NativeToolDefinition] -> ChatInput -> LBS.ByteString
+encodeChat streaming controls tools input = jsonObject $
   field "model" (modelText model)
   <> Encoding.pair "messages" (Encoding.list encodeMessage messages)
   <> field "stream" streaming
   <> foldMap thinkField (inferenceThinking inference)
   <> encodeInferenceOptions inference
-  <> arrayField "tools" encodeTool (chatTools options)
+  <> maybe (arrayField "tools" encodeTool (chatTools options))
+       (Encoding.pair "tools" . Encoding.list encodeNativeTool) tools
+  <> encodeControls controls
   where
     (model, messages, options) = chatInputFields input
     inference = chatInferenceOptions options
 
-encodeGenerate :: Bool -> GenerateInput -> LBS.ByteString
-encodeGenerate streaming input = jsonObject $
+encodeGenerate :: Bool -> InferenceControls -> Maybe NonEmptyText -> Maybe [Int64] -> GenerateInput -> LBS.ByteString
+encodeGenerate streaming controls template context input = jsonObject $
   field "model" (modelText model)
   <> field "prompt" prompt
   <> optional "suffix" (generateSuffix options)
@@ -66,9 +73,18 @@ encodeGenerate streaming input = jsonObject $
   <> field "stream" streaming
   <> optional "raw" (generateRaw options)
   <> encodeInferenceOptions inference
+  <> encodeControls controls
+  <> optional "template" (nonEmptyTextValue <$> template)
+  <> optional "context" context
   where
     (model, prompt, system, options) = generateInputFields input
     inference = generateInferenceOptions options
+
+encodeControls :: InferenceControls -> Encoding.Series
+encodeControls controls =
+  optional "runner" (nonEmptyTextValue <$> inferenceRunner controls)
+  <> optional "truncate" (inferenceTruncate controls)
+  <> optional "shift" (inferenceShift controls)
 
 jsonObject :: Encoding.Series -> LBS.ByteString
 jsonObject = Encoding.encodingToLazyByteString . Encoding.pairs
@@ -119,12 +135,22 @@ parseRole "tool" = Tool
 parseRole role = OtherRole role
 
 encodeTool :: ToolDefinition -> Encoding.Encoding
-encodeTool tool = Encoding.pairs $
-  field "type" ("function" :: Text)
-  <> Encoding.pair "function" (Encoding.pairs $
-    field "name" (nonEmptyTextValue (toolName tool))
-    <> optional "description" (toolDescription tool)
-    <> Encoding.pair "parameters" (objectEncoding (toolParameters tool)))
+encodeTool tool = encodeNativeTool (NativeToolDefinition "function" Nothing (Just function))
+  where
+    function = NativeToolFunction (Just (nonEmptyTextValue (toolName tool)))
+      (toolDescription tool) (Just (toolParameters tool))
+
+encodeNativeTool :: NativeToolDefinition -> Encoding.Encoding
+encodeNativeTool declaration = Encoding.pairs $
+  field "type" (nativeToolType declaration)
+  <> optional "items" (nativeToolItems declaration)
+  <> foldMap encodeNativeToolFunction (nativeToolFunction declaration)
+
+encodeNativeToolFunction :: NativeToolFunction -> Encoding.Series
+encodeNativeToolFunction function = Encoding.pair "function" (Encoding.pairs $
+  optional "name" (nativeToolFunctionName function)
+  <> optional "description" (nativeToolFunctionDescription function)
+  <> foldMap (Encoding.pair "parameters" . objectEncoding) (nativeToolFunctionParameters function))
 
 encodeToolCall :: ToolCall -> Encoding.Encoding
 encodeToolCall call = Encoding.pairs $
@@ -135,12 +161,19 @@ encodeToolCall call = Encoding.pairs $
     <> Encoding.pair "arguments" (objectEncoding (toolCallArguments call)))
 
 decodeChat :: Bool -> ByteString -> Either ProtocolError (ChatPart, Maybe Metrics)
-decodeChat includeLogprobs bytes =
-  decodeInference (["message", "model", "created_at"] <> successKeys) parseResponse bytes
+decodeChat = decodeChatWith [] (\_ -> pure)
+
+decodeChatReply :: Bool -> ByteString -> Either ProtocolError (InferenceReply ChatPart, Maybe Metrics)
+decodeChatReply = decodeChatWith remoteKeys parseRemote
+
+decodeChatWith :: [Key] -> (Object -> ChatPart -> Parser a) -> Bool -> ByteString
+  -> Either ProtocolError (a, Maybe Metrics)
+decodeChatWith extraKeys project includeLogprobs bytes =
+  decodeInference (["message", "model", "created_at"] <> successKeys <> extraKeys) parseResponse bytes
   where
     parseResponse fields = do
       done <- fields .: "done"
-      part <- parsePart fields done
+      part <- project fields =<< parsePart fields done
       metrics <- if done then Just <$> parseMetrics (.:! "created_at") fields else pure Nothing
       pure (part, metrics)
     parsePart fields done = do
@@ -157,15 +190,25 @@ decodeChat includeLogprobs bytes =
       <*> pure probabilities
 
 decodeGenerate :: Bool -> ByteString -> Either ProtocolError (GeneratePart, Maybe Metrics)
-decodeGenerate includeLogprobs bytes =
+decodeGenerate = decodeGenerateWith [] (\_ -> pure) (\_ -> pure)
+
+decodeGenerateReply :: Bool -> ByteString
+  -> Either ProtocolError (InferenceReply GeneratePart, Maybe (Metrics, Maybe [Int64]))
+decodeGenerateReply = decodeGenerateWith remoteKeys parseRemote $ \fields metrics ->
+  (,) metrics <$> Reply.optional fields "context"
+
+decodeGenerateWith :: [Key] -> (Object -> GeneratePart -> Parser a) -> (Object -> Metrics -> Parser terminal)
+  -> Bool -> ByteString -> Either ProtocolError (a, Maybe terminal)
+decodeGenerateWith extraKeys project complete includeLogprobs bytes =
   -- Model and creation time may accompany an error as envelope context.
-  decodeInference (["response", "thinking", "tool_calls", "context"] <> successKeys) parseResponse bytes
+  decodeInference (["response", "thinking", "tool_calls", "context"] <> successKeys <> extraKeys) parseResponse bytes
   where
     parseResponse fields = do
       done <- fields .: "done"
-      part <- parsePart fields done
+      part <- project fields =<< parsePart fields done
       metrics <- parseMetrics parseCreatedAt fields
-      pure (part, if done then Just metrics else Nothing)
+      terminal <- if done then Just <$> complete fields metrics else pure Nothing
+      pure (part, terminal)
     parseCreatedAt fields = traverse parseGenerateTimestamp =<< fields .:! "created_at"
     parsePart fields done = GeneratePart
       -- The prepared API has always accepted omitted text on terminal records.
@@ -173,6 +216,14 @@ decodeGenerate includeLogprobs bytes =
       <*> fields .:! "thinking"
       <*> parseToolCalls (Right bytes) fields
       <*> responseLogprobs includeLogprobs fields
+
+remoteKeys :: [Key]
+remoteKeys = ["remote_model", "remote_host"]
+
+parseRemote :: Object -> a -> Parser (InferenceReply a)
+parseRemote fields part = InferenceReply part
+  <$> fields .:! "model" <*> fields .:! "created_at"
+  <*> fields .:! "remote_model" <*> fields .:! "remote_host"
 
 parseGenerateTimestamp :: Text -> Parser Text
 parseGenerateTimestamp timestamp = do
@@ -212,8 +263,7 @@ parseGenerateTimestamp timestamp = do
     utcLocal format = withUTCDesignator (localTimeFormat (calendarFormat format) (timeOfDayFormat format))
     zoned format = zonedTimeFormat (calendarFormat format) (timeOfDayFormat format) format
 
-decodeInference :: [Key] -> (Object -> Parser (part, Maybe Metrics)) -> ByteString
-  -> Either ProtocolError (part, Maybe Metrics)
+decodeInference :: [Key] -> (Object -> Parser a) -> ByteString -> Either ProtocolError a
 decodeInference conflictingKeys parseSuccess bytes = do
   value <- malformed (decodeExact bytes)
   result <- malformed (parseEither (withObject "inference response" parseResponse) value)

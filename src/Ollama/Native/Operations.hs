@@ -13,15 +13,17 @@ module Ollama.Native.Operations
   , RequestIdentity (..), requestIdentity
   , Destination (..), BodyBytes (..), SingleBody (..), Record (..)
   , singleRequest, streamRequest, uploadRequest
-  , singleResponse, streamResponse, uploadResponse, interpretBody
+  , singleResponse, streamResponse, uploadResponse, interpretBody, decodeNativeError
   , prepareChat, prepareChatStream, prepareGenerate, prepareGenerateStream
-  , prepareEmbed, prepareLegacyEmbeddings, prepareBlobHead, prepareBlobUpload
+  , prepareNativeChat, prepareNativeChatStream, prepareNativeGenerate, prepareNativeGenerateStream
+  , prepareEmbed, prepareEmbedWithRunner, prepareLegacyEmbeddings, prepareBlobHead, prepareBlobUpload
   , prepareRootHead, prepareRoot, prepareVersionHead, prepareTagsHead, prepareStatus
   , prepareTags, prepareShow, preparePS, prepareVersion
+  , prepareNativeTags, prepareNativePS
   , prepareTagsDiscovery, prepareShowDiscovery
   , prepareCreate, prepareCreateStream, preparePull, preparePullStream, preparePush, preparePushStream
   , prepareCopy, prepareDelete
-  , prepareSystemOne, prepareUsage, prepareBalance, prepareWebSearch, prepareWebFetch
+  , prepareSystemOne, prepareNativeSystemOne, prepareUsage, prepareBalance, prepareWebSearch, prepareWebFetch
   , prepareMe, prepareSignout, prepareDisconnect
   , prepareWebSearchExperimental, prepareWebFetchExperimental, prepareModelRecommendations
   ) where
@@ -42,6 +44,7 @@ import qualified Data.ByteString.Base64 as Base64 (encode)
 import qualified Data.ByteString.Char8 as Char8 (dropWhile)
 import qualified Data.ByteString.Lazy as LBS (ByteString)
 import Data.Char (isHexDigit)
+import Data.Int (Int64)
 import qualified Data.List.NonEmpty as NonEmpty (length, toList)
 import Data.Scientific (toRealFloat)
 import Data.Text (Text)
@@ -56,8 +59,11 @@ import Ollama.Internal.CheckedJSON (checkStructure, jsonSpace)
 import Ollama.Internal.ExactJSON (decodeExact)
 import Ollama.Internal.JSONEndpoint
   ( JSONEndpoint, endpointContentType, endpointMethod, endpointPath, endpointSuccessStatus, getJSON, postJSON )
-import Ollama.Internal.NativeInference (decodeChat, decodeGenerate, encodeChat, encodeGenerate)
-import Ollama.Internal.NativeModels (decodeShowDiscovery, decodeShowResult, decodeTagsDiscovery, encodeShowInput)
+import Ollama.Internal.NativeDecision (decodeNativeSystemOne, encodeNativeSystemOne)
+import Ollama.Internal.NativeInference
+  ( decodeChat, decodeChatReply, decodeGenerate, decodeGenerateReply, encodeChat, encodeGenerate )
+import Ollama.Internal.NativeModels
+  ( decodeNativePS, decodeNativeTags, decodeShowDiscovery, decodeShowResult, decodeTagsDiscovery, encodeShowInput )
 import qualified Ollama.Models as Models (decodeModels, decodeRunning, modelsEndpoint, runningEndpoint, showEndpoint)
 import qualified Ollama.Native as Native
   ( Transfer (Pull, Push), completeProgress, copyEndpoint, createEndpoint, decodeCopy, decodeProgress, decodeVersion
@@ -69,7 +75,9 @@ import Ollama.Native.Contracts
   , CopyRequest, CopyStatus, CreateConfig, DeleteRequest
   , Destination (..), EmbedInput (..), EmbedItem (..), EmbedMetrics (..), EmbedOptions (..), EmbedRequest, EncodedKeyError (..)
   , EmbedTarget (..), Embeddings (..), GenerateFinal (..), GenerateInput, GenerateOptions (..)
-  , GeneratePart, InferenceOptions (inferenceLogprobs), InputError (..), MediaItem, Metrics
+  , GeneratePart, InferenceControls, InferenceOptions (inferenceLogprobs), InferenceReply (..)
+  , InputError (..), MediaItem, Metrics, NativeError (..), NativeGenerateFinal (..), NativeRunningModel
+  , NativeSystemOneReply, NativeSystemOneRequest, NativeTag, NativeToolDefinition, NonEmptyText
   , FetchRequest, FetchResult, Model, Progress, ProtocolError (..), PullInput (..), PushInput (..)
   , LegacyEmbeddings (..), LegacyEmbeddingsRequest (..)
   , ModelRecommendation (..), ModelRecommendations (..), RecommendationThinking (..)
@@ -78,7 +86,8 @@ import Ollama.Native.Contracts
   , ShowDiscoveryResult, ShowInput, ShowResult
   , SystemOneRequest, SystemOneResponse, TagDiscovery, TextInputs (..), UnexpectedStatus (..), Usage, UsageQuery
   , UserResponse (..)
-  , chatInputFields, embedRequestFields, generateInputFields, mediaItemFields, modelText, nonEmptyTextValue
+  , chatInputFields, defaultInferenceControls, embedRequestFields, generateInputFields
+  , mediaItemFields, modelText, nonEmptyTextValue
   )
 import qualified Ollama.Reply as Reply (FixedFields (..), ReplyDecoder, decodeReply, nonnegative, optional, replyValue)
 import qualified Ollama.SystemOne as SystemOne (decodeSystemOneResponse, encodeSystemOneRequest, systemOneEndpoint)
@@ -198,27 +207,102 @@ interpretBody (RequireEmpty value) bytes
   | BS.null bytes = Right value
   | otherwise = Left UnexpectedBody
 
+-- | Decode an original native error body or NDJSON error record, including
+-- @StatusCode@ and @Status@ from remote-model errors. Read the HTTP status
+-- from the response separately. Local stream errors carry only @error@.
+-- This decoder preserves the original error text. 'prepareMe',
+-- 'prepareSignout', 'prepareDisconnect', 'prepareWebSearchExperimental' and
+-- 'prepareWebFetchExperimental' redact provider errors at HTTP 200 and
+-- their documented error statuses. 'prepareModelRecommendations' redacts
+-- provider errors at HTTP 200.
+--
+-- With 'ConfiguredServer', 'prepareBalance' and 'prepareUsage' preserve
+-- the provider text in 'ProviderError' for valid HTTP 200 error envelopes.
+-- Their 'singleResponse' returns t'UnexpectedStatus' for other statuses,
+-- including HTTP 401.
+decodeNativeError :: ByteString -> Either ProtocolError NativeError
+decodeNativeError bytes =
+  either (Left . MalformedResponse) Right (decodeExact bytes >>= parseEither (withObject "native error" parse))
+  where
+    parse fields = NativeError <$> fields .: "error"
+      <*> (traverse errorStatus =<< Reply.optional fields "StatusCode")
+      <*> Reply.optional fields "Status"
+      <*> Reply.optional fields "signin_url"
+    errorStatus status
+      | 400 <= status && status <= 599 = pure status
+      | otherwise = fail "expected an HTTP error status"
+
 prepareChat :: Destination -> ChatInput -> PreparedSingle ChatFinal
 prepareChat destination input =
   let !logprobs = chatProbabilityRequested input
-  in jsonSingle destination "/api/chat" (encodeChat False input) (singleInference ChatFinal (decodeChat logprobs))
+  in jsonSingle destination "/api/chat" (encodeChat False defaultInferenceControls Nothing input)
+       (singleInference ChatFinal (decodeChat logprobs))
 
 prepareChatStream :: Destination -> ChatInput -> PreparedStream ChatPart ChatFinal
 prepareChatStream destination input =
   let !logprobs = chatProbabilityRequested input
-  in jsonStream destination "/api/chat" (encodeChat True input) (streamInference ChatFinal (decodeChat logprobs))
+  in jsonStream destination "/api/chat" (encodeChat True defaultInferenceControls Nothing input)
+       (streamInference ChatFinal (decodeChat logprobs))
 
 prepareGenerate :: Destination -> GenerateInput -> PreparedSingle GenerateFinal
 prepareGenerate destination input =
   let !logprobs = generateProbabilityRequested input
-  in jsonSingle destination "/api/generate" (encodeGenerate False input)
+  in jsonSingle destination "/api/generate" (encodeGenerate False defaultInferenceControls Nothing Nothing input)
        (singleInference GenerateFinal (decodeGenerate logprobs))
 
 prepareGenerateStream :: Destination -> GenerateInput -> PreparedStream GeneratePart GenerateFinal
 prepareGenerateStream destination input =
   let !logprobs = generateProbabilityRequested input
-  in jsonStream destination "/api/generate" (encodeGenerate True input)
+  in jsonStream destination "/api/generate" (encodeGenerate True defaultInferenceControls Nothing Nothing input)
        (streamInference GenerateFinal (decodeGenerate logprobs))
+
+-- | Opt into configured-server Chat controls and per-record remote origin metadata.
+-- A supplied list of 'NativeToolDefinition's replaces the input's standard tool
+-- list. 'Nothing' uses the input's tools. 'Just' @[]@ sends @"tools":[]@.
+prepareNativeChat :: InferenceControls -> Maybe [NativeToolDefinition] -> ChatInput
+  -> PreparedSingle (InferenceReply ChatFinal)
+prepareNativeChat controls tools input =
+  let !logprobs = chatProbabilityRequested input
+  in jsonSingle ConfiguredServer "/api/chat" (encodeChat False controls tools input)
+       (singleInference (completeRemote ChatFinal) (decodeChatReply logprobs))
+
+-- | Streaming form of 'prepareNativeChat'.
+prepareNativeChatStream :: InferenceControls -> Maybe [NativeToolDefinition] -> ChatInput
+  -> PreparedStream (InferenceReply ChatPart) (InferenceReply ChatFinal)
+prepareNativeChatStream controls tools input =
+  let !logprobs = chatProbabilityRequested input
+  in jsonStream ConfiguredServer "/api/chat" (encodeChat True controls tools input)
+       (streamInference (completeRemote ChatFinal) (decodeChatReply logprobs))
+
+-- | Opt into configured-server Generate controls, an optional Go prompt
+-- template override, an optional deprecated continuation token vector,
+-- and remote origin metadata. Supply a previous t'NativeGenerateFinal'
+-- context to continue generation. 'Nothing' omits @context@ and
+-- 'Just' @[]@ sends an explicit empty array. The server rejects a template
+-- override or nonempty context in raw mode.
+prepareNativeGenerate :: InferenceControls -> Maybe NonEmptyText -> Maybe [Int64] -> GenerateInput
+  -> PreparedSingle (InferenceReply NativeGenerateFinal)
+prepareNativeGenerate controls template context input =
+  let !logprobs = generateProbabilityRequested input
+  in jsonSingle ConfiguredServer "/api/generate" (encodeGenerate False controls template context input)
+       (singleInference completeNativeGenerate (decodeGenerateReply logprobs))
+
+-- | Streaming form of 'prepareNativeGenerate'.
+prepareNativeGenerateStream :: InferenceControls -> Maybe NonEmptyText -> Maybe [Int64] -> GenerateInput
+  -> PreparedStream (InferenceReply GeneratePart) (InferenceReply NativeGenerateFinal)
+prepareNativeGenerateStream controls template context input =
+  let !logprobs = generateProbabilityRequested input
+  in jsonStream ConfiguredServer "/api/generate" (encodeGenerate True controls template context input)
+       (streamInference completeNativeGenerate (decodeGenerateReply logprobs))
+
+completeNativeGenerate :: InferenceReply GeneratePart -> (Metrics, Maybe [Int64]) -> InferenceReply NativeGenerateFinal
+completeNativeGenerate reply (metrics, context) = completeRemote complete reply metrics
+  where
+    complete part measurements = NativeGenerateFinal (GenerateFinal part measurements) context
+
+completeRemote :: (part -> Metrics -> final) -> InferenceReply part -> Metrics -> InferenceReply final
+completeRemote complete reply metrics =
+  reply {inferenceReplyValue = complete (inferenceReplyValue reply) metrics}
 
 chatProbabilityRequested :: ChatInput -> Bool
 chatProbabilityRequested input =
@@ -231,17 +315,17 @@ generateProbabilityRequested input =
 requestsLogprobs :: InferenceOptions -> Bool
 requestsLogprobs = maybe False (\_ -> True) . inferenceLogprobs
 
-singleInference :: (part -> Metrics -> final)
-  -> (ByteString -> Either ProtocolError (part, Maybe Metrics)) -> ByteString -> Either ProtocolError final
+singleInference :: (part -> terminal -> final)
+  -> (ByteString -> Either ProtocolError (part, Maybe terminal)) -> ByteString -> Either ProtocolError final
 singleInference complete decode bytes = do
-  (part, metrics) <- decode bytes
-  maybe (Left IncompleteSingle) (Right . complete part) metrics
+  (part, terminal) <- decode bytes
+  maybe (Left IncompleteSingle) (Right . complete part) terminal
 
-streamInference :: (part -> Metrics -> final) -> (ByteString -> Either ProtocolError (part, Maybe Metrics))
+streamInference :: (part -> terminal -> final) -> (ByteString -> Either ProtocolError (part, Maybe terminal))
   -> ByteString -> Either ProtocolError (Record part final)
 streamInference complete decode bytes = do
-  (part, metrics) <- decode bytes
-  pure (maybe (Progress part) (Terminal . complete part) metrics)
+  (part, terminal) <- decode bytes
+  pure (maybe (Progress part) (Terminal . complete part) terminal)
 
 jsonSingle :: Destination -> ByteString -> LBS.ByteString
   -> (ByteString -> Either ProtocolError a) -> PreparedSingle a
@@ -260,7 +344,16 @@ jsonPost destination path = RequestHead destination "POST" path "" (Just "applic
 -- the vector count against the encoded inputs and requires nonempty vectors
 -- of consistent width. An explicit local empty batch expects zero vectors.
 prepareEmbed :: EmbedTarget -> EmbedRequest -> Either InputError (PreparedSingle (Reply Embeddings))
-prepareEmbed target request = do
+prepareEmbed target = prepareEmbedding target Nothing
+
+-- | Select the runner for a configured-server embedding request. This uses
+-- the local embedding profile, including media and load-only empty input.
+prepareEmbedWithRunner :: NonEmptyText -> EmbedRequest -> Either InputError (PreparedSingle (Reply Embeddings))
+prepareEmbedWithRunner runner = prepareEmbedding LocalEmbedExtensions (Just runner)
+
+prepareEmbedding :: EmbedTarget -> Maybe NonEmptyText -> EmbedRequest
+  -> Either InputError (PreparedSingle (Reply Embeddings))
+prepareEmbedding target runner request = do
   (!count, inputEncoding) <- encodeEmbedInput target input
   let bytes = Encoding.encodingToLazyByteString $ Encoding.pairs $
         field "model" (modelText model)
@@ -269,6 +362,7 @@ prepareEmbed target request = do
         <> optional "dimensions" (embedDimensions options)
         <> foldMap keepAliveField (embedKeepAlive options)
         <> foldMap optionsField (embedModelOptions options)
+        <> optional "runner" (nonEmptyTextValue <$> runner)
   pure (jsonSingle destination "/api/embed" bytes (decodeEmbeddings count))
   where
     (model, input, options) = embedRequestFields request
@@ -488,6 +582,16 @@ discoverySingle request bytes decode =
 preparePS :: PreparedSingle (Reply [RunningModel])
 preparePS = prepareGet ConfiguredServer Models.runningEndpoint "" (providerResult Models.decodeRunning)
 
+-- | Catalogue with the extra manifest details and advertised capabilities.
+prepareNativeTags :: Destination -> PreparedSingle (Reply [NativeTag])
+prepareNativeTags destination =
+  prepareGet destination Models.modelsEndpoint "" (providerResult decodeNativeTags)
+
+-- | Running models with the runner reported for each row.
+prepareNativePS :: PreparedSingle (Reply [NativeRunningModel])
+prepareNativePS =
+  prepareGet ConfiguredServer Models.runningEndpoint "" (providerResult decodeNativePS)
+
 prepareVersion :: PreparedSingle (Reply ServerVersion)
 prepareVersion = prepareGet ConfiguredServer Native.versionEndpoint "" (providerResult Native.decodeVersion)
 
@@ -551,6 +655,14 @@ prepareDelete request = PreparedSingle
 prepareSystemOne :: Destination -> SystemOneRequest -> PreparedSingle SystemOneResponse
 prepareSystemOne destination request = prepareJSON destination SystemOne.systemOneEndpoint
   (SystemOne.encodeSystemOneRequest request) (RequiredBody (providerResult (SystemOne.decodeSystemOneResponse request)))
+
+-- | Prepared decision request for the configured server with optional runner
+-- selection, native JSON state and questions, typed answers and cached prompt metrics.
+prepareNativeSystemOne :: Maybe NonEmptyText -> NativeSystemOneRequest
+  -> PreparedSingle (Reply NativeSystemOneReply)
+prepareNativeSystemOne runner request = prepareJSON ConfiguredServer SystemOne.systemOneEndpoint
+  (encodeNativeSystemOne (nonEmptyTextValue <$> runner) request)
+  (RequiredBody (providerResult (decodeNativeSystemOne request)))
 
 prepareUsage :: Destination -> UsageQuery -> PreparedSingle (Reply Usage)
 prepareUsage destination query = prepareGet destination Account.usageEndpoint encodedQuery
