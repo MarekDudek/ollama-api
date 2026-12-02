@@ -141,6 +141,17 @@ cancellation and cleanup. Here `PrematureEOF` names an application-level
 outcome. The framer reports buffered bytes, and the decoder reports protocol
 evidence for one record.
 
+Prepared Chat validates supplied metadata on every successful record, in
+both the ordinary and opt-in native operations. It uses the same timestamp
+and nonnegative integer count and duration checks as prepared Generate.
+Metadata may be omitted. Completion metrics retain the original timestamp
+text, and opt-in native progress also exposes that text with the remote
+origin fields. This tightens prepared Chat replies that previously passed
+with malformed metadata. The frozen `Ollama.Chat` codec retains its
+best-effort metadata projection.
+[Pinned Chat response type](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/api/types.go#L646-L691) ·
+[Legacy Chat codec](../src/Ollama/Chat.hs)
+
 ### Offline inference fixtures
 
 Send `messages:[{"role":"user","content":"Say hello"}]` to `/api/chat` and
@@ -617,6 +628,9 @@ and checks response answer names, types, choice alternatives and ordered
 score definitions against those questions. Profile-specific model, question
 and size limits are provider-owned. Usage closes over the submitted
 `UsageQuery` to check range, scope, grouping and continuous bucket coverage.
+The prepared usage decoder requires supplied token counts to be nonnegative
+integers across totals, buckets and their breakdowns. Missing or null
+optional metrics yield `Nothing` and the reply retains the delivered bytes.
 It adapts the legacy encoder's leading `?` to the executor query view while
 keeping parameter order. For example, `UsageQuery Days7 Team True` prepares
 the path `/api/usage` and query `range=7d&scope=team&group_by=model`.
@@ -684,12 +698,18 @@ renderer's limits.
 `prepareNativeSystemOne` takes an optional runner
 for the configured server. Its `Reply NativeSystemOneReply` includes
 the bound answers in submitted question order, usage and the optional
-cached prompt count. `NativeScoreAnswer` returns the received legend as
-`[Value]` in scale order, including structured values from Clef and rendered
+cached prompt count. `NativeChoiceAnswer` lists probabilities in submitted
+alternative order, including ties. `NativeScoreAnswer` returns the received
+legend as `[Value]` in scale order, including structured values from Clef and rendered
 strings from Kev. Legend and probability keys must cover the submitted
 scale indices. For string-only criteria, the legend must contain the
-original labels or the labels trimmed by Go's `strings.TrimSpace`. The score is
-preserved with a float64 rounding allowance at the scale's upper endpoint.
+original labels or the labels trimmed by Go's `strings.TrimSpace`. For
+scales containing non-string criteria, the decoder binds legend values by
+index and relays their provider-supplied contents. The decoder checks
+question names and types, index coverage, probability ranges and totals,
+and the score's scale range with a float64 rounding allowance at the
+upper endpoint. Score, confidence and the meaning of structured legend
+values come from the provider.
 For up to 255 probabilities that are all multiples of `0.0001`, the decoder
 allows a total difference from one of `0.00005` per alternative when that
 exceeds the fixed `0.0001` tolerance. The legacy
@@ -755,8 +775,10 @@ for other input. It validates the path spelling without decoding any key.
 
 Recommendation children retain the model and description, optional context
 length, maximum output tokens, VRAM bytes, required plan and thinking
-metadata. Thinking choices and defaults use booleans or named levels. The
-local handler populates `recommendations` from its list cache or defaults.
+metadata. Resource estimates are nonnegative integers. Zero is accepted,
+and a missing or null estimate yields `Nothing`. Thinking choices and
+defaults use booleans or named levels. The local handler populates
+`recommendations` from its list cache or defaults.
 If the cache serves an unsupported thinking descriptor, `recommendationThinking`
 is `Nothing` for that entry, and the reply retains the ordered list and
 the original bytes.

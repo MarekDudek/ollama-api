@@ -174,8 +174,8 @@ decodeChatWith extraKeys project includeLogprobs bytes =
     parseResponse fields = do
       done <- fields .: "done"
       part <- project fields =<< parsePart fields done
-      metrics <- if done then Just <$> parseMetrics (.:! "created_at") fields else pure Nothing
-      pure (part, metrics)
+      metrics <- parseMetrics fields
+      pure (part, if done then Just metrics else Nothing)
     parsePart fields done = do
       probabilities <- responseLogprobs includeLogprobs fields
       if done && not (KeyMap.member "message" fields)
@@ -206,10 +206,9 @@ decodeGenerateWith extraKeys project complete includeLogprobs bytes =
     parseResponse fields = do
       done <- fields .: "done"
       part <- project fields =<< parsePart fields done
-      metrics <- parseMetrics parseCreatedAt fields
+      metrics <- parseMetrics fields
       terminal <- if done then Just <$> complete fields metrics else pure Nothing
       pure (part, terminal)
-    parseCreatedAt fields = traverse parseGenerateTimestamp =<< fields .:! "created_at"
     parsePart fields done = GeneratePart
       -- The prepared API has always accepted omitted text on terminal records.
       <$> (if done then fromMaybe "" <$> fields .:! "response" else fields .: "response")
@@ -225,8 +224,8 @@ parseRemote fields part = InferenceReply part
   <$> fields .:! "model" <*> fields .:! "created_at"
   <*> fields .:! "remote_model" <*> fields .:! "remote_host"
 
-parseGenerateTimestamp :: Text -> Parser Text
-parseGenerateTimestamp timestamp = do
+parseInferenceTimestamp :: Text -> Parser Text
+parseInferenceTimestamp timestamp = do
   let (whole, decimalAndOffset) = Text.span (\c -> c /= '.' && c /= ',') timestamp
   -- A signed extended date and clock with a numeric offset fits in 26 characters.
   unless (Text.length whole <= 26) (fail "invalid created_at timestamp")
@@ -283,10 +282,10 @@ successKeys =
   , "prompt_eval_count", "prompt_eval_cached_count", "prompt_eval_duration", "eval_count", "eval_duration"
   ]
 
-parseMetrics :: (Object -> Parser (Maybe Text)) -> Object -> Parser Metrics
-parseMetrics parseCreatedAt fields = Metrics
+parseMetrics :: Object -> Parser Metrics
+parseMetrics fields = Metrics
   <$> fields .:! "model"
-  <*> parseCreatedAt fields
+  <*> (traverse parseInferenceTimestamp =<< fields .:! "created_at")
   <*> fields .:! "done_reason"
   <*> nonnegative "total_duration"
   <*> nonnegative "load_duration"
