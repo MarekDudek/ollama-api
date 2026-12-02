@@ -22,6 +22,7 @@ import qualified Ollama.Native.Contracts as Native
 import Ollama.Native.Framing (FrameStep (Frame), frameNext, positiveByteCount, startFraming)
 import qualified Ollama.Native.Operations as Ops
 import Ollama.Reply (replyBytes, replyValue)
+import qualified Ollama.SystemOne as SystemOne (Usage (..))
 import Ollama.Web (FetchResult (FetchResult), decodeFetch, fetchEndpoint)
 
 main :: IO ()
@@ -312,18 +313,28 @@ checkOrdinary model = do
 
   state <- maybe (fail "fixture state") pure (Native.mkState "Fixture")
   questions <- checked (Native.parseQuestions "{\"ready\":{\"type\":\"noul\",\"instructions\":\"Ready?\"}}")
-  let decide = Ops.prepareSystemOne Ops.OllamaCloud (Native.mkSystemOneRequest model state questions [] Nothing)
+  keepAlive <- checked (Native.parseKeepAlive "0030")
+  expect "typed question definitions and keep-alive validation from the Native facade"
+    (Native.questionDefinitions questions == [("ready", Native.NoulQuestion "Ready?" Nothing)]
+      && Native.parseKeepAlive "-2" == Left "keep-alive seconds out of range")
+  let decision residency = Ops.prepareSystemOne Ops.OllamaCloud (Native.mkSystemOneRequest model state questions [] residency)
+      decide = decision Nothing
       (decisionHead, decisionBytes) = Ops.singleRequest decide
   expect "direct-cloud System One request"
     (Ops.requestPath decisionHead == "/v1/systemone" && Ops.requestIdentity decisionHead == Ops.DirectCloudBearer
       && decisionBytes == Ops.JSONBytes
         "{\"model\":\" fixture \",\"state\":\"Fixture\",\"questions\":{\"ready\":{\"type\":\"noul\",\"instructions\":\"Ready?\"}}}")
+  expect "the parsed keep-alive reaches the System One request as seconds"
+    (snd (Ops.singleRequest (decision (Just keepAlive))) == Ops.JSONBytes
+        ("{\"model\":\" fixture \",\"state\":\"Fixture\",\"questions\":{\"ready\":{\"type\":\"noul\","
+          <> "\"instructions\":\"Ready?\"}},\"keep_alive\":30}"))
   decisionBody <- checked (Ops.singleResponse decide 200)
   let answer name = "{\"model\":\"fixture\",\"answers\":{\"" <> name <> "\":{\"type\":\"noul\",\"noul\":0.75}},"
         <> "\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}"
   decided <- checked (Ops.interpretBody decisionBody (answer "ready"))
   expect "System One binds the named question"
     (Native.systemOneAnswers decided == [("ready", Native.NoulAnswer 0.75)]
+      && Native.systemOneUsage decided == SystemOne.Usage 4 1
       && isMalformed (Ops.interpretBody decisionBody (answer "other")))
 
   let usage = Ops.prepareUsage Ops.ConfiguredServer (Native.UsageQuery Native.Days7 Native.Self False)
@@ -338,10 +349,10 @@ checkOrdinary model = do
   usageBody <- checked (Ops.singleResponse usage 200)
   mismatch <- checked (Ops.singleResponse
     (Ops.prepareUsage Ops.OllamaCloud (Native.UsageQuery Native.Days7 Native.Team False)) 200)
-  used <- checked (Ops.interpretBody usageBody rawUsage)
+  used <- Native.replyValue <$> checked (Ops.interpretBody usageBody rawUsage)
   expect "usage decoder retains the requested scope and covered buckets"
-    (Native.usageScope (Native.replyValue used) == Native.Self
-      && length (Native.usageBuckets (Native.replyValue used)) == 8
+    (Native.usageScope (used :: Native.Usage) == Native.Self
+      && length (Native.usageBuckets used) == 8
       && isMalformed (Ops.interpretBody mismatch rawUsage))
   where
     bucket :: Int -> BS.ByteString

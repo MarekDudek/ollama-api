@@ -88,8 +88,10 @@ grep -Fq 'href="Ollama-Native-Contracts.html' "$doc_root/Ollama-Native-Operation
 grep -Fq 'href="Ollama-Native-Contracts.html#v:finalMessage"' "$doc_root/Ollama-Native-Operations.html"
 grep -Fq 'href="Ollama-Native-Framing.html' "$doc_root/Ollama-Native-Operations.html"
 grep -Fq 'href="Ollama-Native-Operations.html' "$doc_root/Ollama-Native-Framing.html"
+grep -Fq 'id="v:parseKeepAlive"' "$doc_root/Ollama-Native-Contracts.html"
+grep -Fq 'id="v:questionDefinitions"' "$doc_root/Ollama-Native-Contracts.html"
 grep -Fq 'is future design.' "$doc_root/Ollama-Native-Operations.html"
-printf 'Verified generated Native Haddock pages, cross-links and executor boundary\n'
+printf 'Verified generated Native Haddock pages, facade exports, cross-links and executor boundary\n'
 
 install_root=$("${stack_cmd[@]}" path --local-install-root)
 "${stack_cmd[@]}" exec ghc-pkg -- --no-user-package-db dump \

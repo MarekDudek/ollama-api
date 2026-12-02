@@ -77,8 +77,11 @@ allowedImports =
   , ("Ollama.BlobDigest",
       "BlobDigest BlobPresence BlobPresence(..) BlobUpload BlobUpload(..) blobCheckMethod blobContentType \
       \blobDigestText blobPath blobPresenceStatuses blobUploadMethod blobUploadStatuses parseBlobDigest")
+  , ("Ollama.Chat", "chatPath")
   , ("Ollama.Delete",
       "DeleteRequest deleteContentType deleteMethod deletePath deleteSuccessStatus encodeDeleteRequest mkDeleteRequest")
+  , ("Ollama.Embed", "embedEndpoint")
+  , ("Ollama.Generate", "generateEndpoint")
   , ("Ollama.GenerationFields",
       "KeepAlive KeepAlive(..) Logprob Logprob(..) Logprobs Logprobs(..) RequestFormat RequestFormat(..) \
       \ResponseMetadata TokenProbability TokenProbability(..) field formatField keepAliveField \
@@ -132,7 +135,7 @@ allowedImports =
       \replyBytes replyDocument replyFields replyValue utcTime")
   , ("Ollama.SystemOne",
       "Answer(..) Media Question(..) Questions State SystemOneKeepAlive SystemOneRequest SystemOneResponse SystemOneResponse(..) \
-      \Usage(..) decodeSystemOneResponse encodeMedia encodeSystemOneRequest mkState mkSystemOneRequest parseQuestions \
+      \Usage(..) decodeSystemOneResponse encodeMedia encodeSystemOneRequest mkState mkSystemOneRequest parseKeepAlive parseQuestions \
       \parseStateJSON questionDefinitions systemOneEndpoint")
   , ("Ollama.Web",
       "FetchRequest FetchResult(..) SearchRequest SearchResult(..) decodeFetch decodeSearch encodeFetch encodeSearch \
