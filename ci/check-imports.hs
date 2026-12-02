@@ -33,7 +33,7 @@ allowedImports =
   [ ("Control.Monad", "unless when")
   , ("Data.Aeson",
       ".: .:! .:? .= Encoding FromJSON FromJSON.parseJSON Key Object ToJSON ToJSON.toEncoding \
-      \Value Value.Bool Value.Null Value.Object Value.String eitherDecodeStrict' encode object toEncoding \
+      \Value Value.Array Value.Bool Value.Null Value.Object Value.String eitherDecodeStrict' encode object toEncoding \
       \withArray withObject withText")
   , ("Data.Aeson.Decoding.ByteString", "bsToTokens")
   , ("Data.Aeson.Decoding.Tokens",
@@ -50,14 +50,14 @@ allowedImports =
   , ("Data.ByteString.Base64", "decode encode")
   , ("Data.ByteString.Builder", "byteString")
   , ("Data.ByteString.Char8", "all dropWhile dropWhileEnd pack readInt64 takeWhile uncons")
-  , ("Data.ByteString.Lazy", "ByteString fromStrict length take toStrict")
+  , ("Data.ByteString.Lazy", "ByteString drop fromStrict length take toStrict")
   , ("Data.Char", "isHexDigit isSpace toLower")
   , ("Data.Fixed", "mod'")
   , ("Data.Foldable", "traverse_")
   , ("Data.Int", "Int64")
   , ("Data.List.NonEmpty", "NonEmpty length toList")
   , ("Data.Maybe", "fromMaybe mapMaybe")
-  , ("Data.Scientific", "Scientific base10Exponent coefficient toBoundedInteger toRealFloat")
+  , ("Data.Scientific", "Scientific base10Exponent coefficient normalize toBoundedInteger toRealFloat")
   , ("Data.Text",
       "Text all append breakOn breakOnEnd drop dropAround filter isInfixOf isPrefixOf isSuffixOf length null \
       \pack span splitOn strip stripPrefix stripSuffix take toCaseFold toLower unpack")
@@ -87,16 +87,21 @@ allowedImports =
   , ("Ollama.Internal.ExactJSON", "JSONStep(..) decodeExact rewriteExactObject validateWireValues")
   , ("Ollama.Internal.JSONEndpoint",
       "JSONEndpoint endpointContentType endpointMethod endpointPath endpointSuccessStatus getJSON postJSON")
-  , ("Ollama.Internal.NativeInference", "decodeChat decodeGenerate encodeChat encodeGenerate")
+  , ("Ollama.Internal.NativeDecision",
+      "NativeSystemOneRequest NativeSystemOneReply(..) NativeSystemOneAnswer(..) nativeSystemOneRequest nativeSystemOneFromRequest \
+      \decodeNativeSystemOne encodeNativeSystemOne")
+  , ("Ollama.Internal.NativeInference",
+      "decodeChat decodeChatReply decodeGenerate decodeGenerateReply encodeChat encodeGenerate")
   , ("Ollama.Internal.NativeModels",
       "DiscoveryField(..) DiscoveryThinking(..) ShowDescription(..) ShowDetails(..) \
       \ShowDiscoveryDescription(..) ShowDiscoveryManifest(..) ShowDiscoveryResult(..) ShowInput(..) \
       \ShowManifest(..) ShowManifestDescription(..) ShowManifestsResult(..) ShowResult(..) ShowSelection(..) \
-      \TagDiscovery(..) ThinkingMode(..) decodeShowDiscovery decodeShowResult decodeTagsDiscovery defaultShowInput encodeShowInput")
+      \TagDiscovery(..) ThinkingMode(..) decodeShowDiscovery decodeShowResult decodeTagsDiscovery defaultShowInput encodeShowInput \
+      \NativeTag(..) NativeRunningModel(..) decodeNativeTags decodeNativePS")
   , ("Ollama.JSON", "CheckedObject jsonSpace objectEncoding optionalField optionalValue validateObject")
   , ("Ollama.Model", "Model mkModel modelText")
   , ("Ollama.Models",
-      "AvailableModel(..) ModelDetails ModelDetails(..) RunningModel(..) decodeModels decodeRunning modelsEndpoint \
+      "AvailableModel AvailableModel(..) ModelDetails ModelDetails(..) RunningModel RunningModel(..) decodeModels decodeRunning modelsEndpoint \
       \runningEndpoint showEndpoint")
   , ("Ollama.Native",
       "CopyRequest(..) CopyStatus(..) CreateConfig Progress Progress.progressStatus Progress.progressDigest \
@@ -109,6 +114,9 @@ allowedImports =
       \EmbedOptions EmbedOptions(..) EmbedRequest EmbedTarget EmbedTarget(..) Embeddings Embeddings(..) \
       \GenerateFinal GenerateFinal(..) GenerateInput GenerateOptions GenerateOptions(..) GeneratePart GeneratePart(..) \
       \InferenceOptions InferenceOptions(..) InferenceOptions.inferenceLogprobs InputError InputError(..) Logprob Logprob(..) \
+      \InferenceControls InferenceControls(..) InferenceReply(..) defaultInferenceControls NonEmptyText \
+      \NativeError(..) NativeGenerateFinal(..) NativeTag NativeRunningModel NativeSystemOneRequest NativeSystemOneReply \
+      \NativeToolDefinition NativeToolDefinition(..) NativeToolFunction(..) \
       \LegacyEmbeddings(..) LegacyEmbeddingsRequest(..) \
       \MediaItem Message Message(..) Metrics Metrics(..) ProtocolError ProtocolError(..) Reply Role Role(..) \
       \TextInputs TextInputs(..) ThinkSetting ThinkSetting(..) TokenProbability TokenProbability(..) ToolCall ToolCall(..) \
@@ -123,9 +131,9 @@ allowedImports =
       "FixedFields(..) Reply ReplyDecoder WireTime decodeReply nonnegative optional parseWireTime \
       \replyBytes replyDocument replyFields replyValue utcTime")
   , ("Ollama.SystemOne",
-      "Answer(..) Media Question(..) Questions State SystemOneKeepAlive SystemOneRequest SystemOneResponse(..) \
-      \decodeSystemOneResponse encodeMedia encodeSystemOneRequest mkState mkSystemOneRequest parseQuestions \
-      \parseStateJSON systemOneEndpoint")
+      "Answer(..) Media Question(..) Questions State SystemOneKeepAlive SystemOneRequest SystemOneResponse SystemOneResponse(..) \
+      \Usage(..) decodeSystemOneResponse encodeMedia encodeSystemOneRequest mkState mkSystemOneRequest parseQuestions \
+      \parseStateJSON questionDefinitions systemOneEndpoint")
   , ("Ollama.Web",
       "FetchRequest FetchResult(..) SearchRequest SearchResult(..) decodeFetch decodeSearch encodeFetch encodeSearch \
       \fetchEndpoint mkFetchRequest mkSearchRequest searchEndpoint")

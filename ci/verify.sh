@@ -128,7 +128,7 @@ reject_import() {
   fi
 }
 
-for internal in CheckedJSON ExactJSON JSONEndpoint NativeInference NativeModels; do
+for internal in CheckedJSON ExactJSON JSONEndpoint NativeDecision NativeInference NativeModels; do
   reject_import "Ollama.Internal.$internal" "" "hidden module"
 done
 
@@ -152,6 +152,7 @@ Native.Contracts ChatInput ChatInput
 Native.Contracts GenerateInput GenerateInput
 Native.Contracts EmbedRequest EmbedRequest
 Native.Contracts MediaItem MediaItem
+Native.Contracts NativeSystemOneRequest NativeSystemOneRequest
 Native.Contracts NonEmptyText NonEmptyText
 Native.Framing Framer Framer
 Native.Framing PositiveByteCount PositiveByteCount

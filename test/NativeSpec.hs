@@ -4,11 +4,14 @@ module Main (main) where
 
 import Control.Exception (bracket_)
 import Control.Monad (forM_)
+import Data.Aeson (Value (Null, String), eitherDecodeStrict', (.=))
+import qualified Data.Aeson as Aeson (object)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as Char8
 import qualified Data.ByteString.Lazy as LBS
 import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.Either (isLeft, isRight)
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text.Encoding as Text (decodeUtf8, encodeUtf8)
@@ -18,10 +21,614 @@ import Ollama.Native.Contracts
 import Ollama.Native.Framing
 import Ollama.Native.Operations
 import Ollama.Reply (fixedMember)
+import qualified Ollama.SystemOne as SystemOne
 import Test.Hspec
 
 main :: IO ()
 main = hspec $ do
+  describe "pinned native field conformance" $ do
+    it "keeps previous inference bytes and binds runner, truncate, shift and template to both modes" $ do
+      model <- fixtureModel
+      runner <- just (nonEmptyText "llama.cpp")
+      template <- just (nonEmptyText "{{ .Prompt }}\n")
+      let defaults = defaultInferenceControls
+          controls = InferenceControls (Just runner) (Just False) (Just True)
+          chat = chatInput model [userMessage "prompt"] defaultChatOptions
+          generate = generateInput model "prompt" "system" defaultGenerateOptions
+          chatPrefix = "{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"prompt\"}],\"stream\":"
+          genPrefix = "{\"model\":\"fixture\",\"prompt\":\"prompt\",\"system\":\"system\",\"stream\":"
+          controlsBytes = ",\"runner\":\"llama.cpp\",\"truncate\":false,\"shift\":true"
+          templateBytes = ",\"template\":\"{{ .Prompt }}\\n\""
+      singleRequest (prepareNativeChat defaults Nothing chat) `shouldBe` singleRequest (prepareChat ConfiguredServer chat)
+      streamRequest (prepareNativeChatStream defaults Nothing chat) `shouldBe` streamRequest (prepareChatStream ConfiguredServer chat)
+      singleRequest (prepareNativeGenerate defaults Nothing Nothing generate)
+        `shouldBe` singleRequest (prepareGenerate ConfiguredServer generate)
+      streamRequest (prepareNativeGenerateStream defaults Nothing Nothing generate)
+        `shouldBe` streamRequest (prepareGenerateStream ConfiguredServer generate)
+      forM_ [(singleRequest (prepareNativeChat controls Nothing chat), "false"),
+             (streamRequest (prepareNativeChatStream controls Nothing chat), "true")] $ \(request, mode) ->
+        checkJSON request ConfiguredServer "/api/chat" (JSONBytes (chatPrefix <> mode <> controlsBytes <> "}"))
+      forM_ [(singleRequest (prepareNativeGenerate controls (Just template) Nothing generate), "false"),
+             (streamRequest (prepareNativeGenerateStream controls (Just template) Nothing generate), "true")] $ \(request, mode) ->
+        checkJSON request ConfiguredServer "/api/generate"
+          (JSONBytes (genPrefix <> mode <> controlsBytes <> templateBytes <> "}"))
+
+    it "encodes custom Chat tools and explicit empty replacements in both modes" $ do
+      model <- fixtureModel
+      name <- just (nonEmptyText "lookup")
+      parameters <- right (validateObject "{ \"type\":\"object\", \"properties\":{} }")
+      items <- right (eitherDecodeStrict' "[{\"kind\":\"query\"},true,7,null]")
+      let controls = defaultInferenceControls
+          function = ToolDefinition name (Just "Find") parameters
+          nativeFunction = Just (NativeToolFunction (Just "lookup") (Just "Find") (Just parameters))
+          chat = chatInput model [userMessage "prompt"] (ChatOptions defaultInferenceOptions [function])
+          tools = Just [NativeToolDefinition "query" (Just items) nativeFunction,
+                        NativeToolDefinition "function" Nothing nativeFunction]
+          functionBytes = "\"function\":{\"name\":\"lookup\",\"description\":\"Find\","
+            <> "\"parameters\":{ \"type\":\"object\", \"properties\":{} }}"
+          prefix mode = "{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"prompt\"}],\"stream\":" <> mode
+          standard = "{\"type\":\"function\"," <> functionBytes <> "}"
+      forM_ [(singleRequest (prepareNativeChat controls tools chat),
+              singleRequest (prepareNativeChat controls (Just []) chat),
+              singleRequest (prepareNativeChat controls Nothing chat),
+              singleRequest (prepareChat ConfiguredServer chat), "false"),
+             (streamRequest (prepareNativeChatStream controls tools chat),
+              streamRequest (prepareNativeChatStream controls (Just []) chat),
+              streamRequest (prepareNativeChatStream controls Nothing chat),
+              streamRequest (prepareChatStream ConfiguredServer chat), "true")] $ \(native, empty, unchanged, legacy, mode) -> do
+        checkJSON native ConfiguredServer "/api/chat" $ JSONBytes
+          (prefix mode <> ",\"tools\":[{\"type\":\"query\",\"items\":[{\"kind\":\"query\"},true,7,null],"
+            <> functionBytes <> "}," <> standard <> "]}")
+        unchanged `shouldBe` legacy
+        checkJSON legacy ConfiguredServer "/api/chat" (JSONBytes (prefix mode <> ",\"tools\":[" <> standard <> "]}"))
+        checkJSON empty ConfiguredServer "/api/chat" (JSONBytes (prefix mode <> ",\"tools\":[]}"))
+
+    it "encodes template-only Chat tools with omitted or empty function names in both modes" $ do
+      model <- fixtureModel
+      items <- right (eitherDecodeStrict' "[{\"kind\":\"query\"}]")
+      let controls = defaultInferenceControls
+          chat = chatInput model [] defaultChatOptions
+          tool function = Just [NativeToolDefinition "query" (Just items) function]
+          prefix mode = "{\"model\":\"fixture\",\"messages\":[],\"stream\":" <> mode
+            <> ",\"tools\":[{\"type\":\"query\",\"items\":[{\"kind\":\"query\"}]"
+      forM_ [(Nothing, ""),
+             (Just (NativeToolFunction Nothing (Just "Find") Nothing), ",\"function\":{\"description\":\"Find\"}"),
+             (Just (NativeToolFunction (Just "") Nothing Nothing), ",\"function\":{\"name\":\"\"}")] $
+        \(function, member) -> do
+          checkJSON (singleRequest (prepareNativeChat controls (tool function) chat)) ConfiguredServer "/api/chat"
+            (JSONBytes (prefix "false" <> member <> "}]}"))
+          checkJSON (streamRequest (prepareNativeChatStream controls (tool function) chat)) ConfiguredServer "/api/chat"
+            (JSONBytes (prefix "true" <> member <> "}]}"))
+
+    it "replays terminal Generate context and distinguishes omission from an empty vector" $ do
+      model <- fixtureModel
+      let controls = defaultInferenceControls
+          input = generateInput model "prompt" "" defaultGenerateOptions
+          single tokens = prepareNativeGenerate controls Nothing tokens input
+          stream tokens = prepareNativeGenerateStream controls Nothing tokens input
+          prefix mode = "{\"model\":\"fixture\",\"prompt\":\"prompt\",\"system\":\"\",\"stream\":" <> mode
+          done member = "{\"response\":\"end\",\"done\":true" <> member <> "}"
+          contextOf = generateContext . inferenceReplyValue
+      singleBody <- right (singleResponse (single Nothing) 200)
+      streamRecord <- right (streamResponse (stream Nothing) 200)
+      let singleContext raw = contextOf <$> interpretBody singleBody raw
+          streamContext raw = do
+            record <- streamRecord raw
+            case record of
+              Terminal final -> Right (contextOf final)
+              Progress _ -> Left IncompleteSingle
+      forM_ [("", Nothing), (",\"context\":[]", Just []),
+             (",\"context\":[-9223372036854775808,0,9223372036854775807]", Just [minBound, 0, maxBound])] $
+        \(member, expected) -> do
+          singleContext (done member) `shouldBe` Right expected
+          streamContext (done member) `shouldBe` Right expected
+      forM_ [",\"context\":null", ",\"context\":{}", ",\"context\":[\"11\"]", ",\"context\":[1.25]",
+             ",\"context\":[9223372036854775808]", ",\"context\":[-9223372036854775809]", ",\"context\":[],\"context\":[1]"] $
+        \member -> do
+          singleContext (done member) `shouldSatisfy` malformed
+          streamContext (done member) `shouldSatisfy` malformed
+      case streamRecord "{\"response\":\"part\",\"done\":false,\"context\":[99]}" of
+        Right (Progress part) -> generateContent (inferenceReplyValue part) `shouldBe` "part"
+        _ -> expectationFailure "expected Generate progress"
+      resumedSingle <- right (singleContext (done ",\"context\":[11,22]"))
+      resumedStream <- right (streamContext (done ",\"context\":[33,44]"))
+      forM_ [(singleRequest (single Nothing), "false", ""), (streamRequest (stream Nothing), "true", ""),
+             (singleRequest (single (Just [])), "false", ",\"context\":[]"),
+             (streamRequest (stream (Just [])), "true", ",\"context\":[]"),
+             (singleRequest (single resumedSingle), "false", ",\"context\":[11,22]"),
+             (streamRequest (stream resumedStream), "true", ",\"context\":[33,44]")] $ \(request, mode, member) ->
+        checkJSON request ConfiguredServer "/api/generate" (JSONBytes (prefix mode <> member <> "}"))
+      oldBody <- right (singleResponse (prepareGenerate ConfiguredServer input) 200)
+      (generateContent . finalOutput <$> interpretBody oldBody (done ",\"context\":null")) `shouldBe` Right "end"
+
+    it "reads remote-backed Chat and Generate identities in single, progress and terminal records" $ do
+      model <- fixtureModel
+      let options = defaultInferenceControls
+          generate = generateInput model "prompt" "" defaultGenerateOptions
+          chat = chatInput model [userMessage "prompt"] defaultChatOptions
+          metadata = "\"model\":\"fixture\",\"remote_model\":\"original\",\"remote_host\":\"https://example.test\","
+            <> "\"created_at\":\"2026-01-02T03:04:05.123Z\","
+          genDone = "{" <> metadata <> "\"response\":\"end\",\"done\":true,\"eval_count\":3}"
+          chatDone = "{" <> metadata <> "\"message\":{\"role\":\"assistant\",\"content\":\"end\"},\"done\":true}"
+          origin record = (inferenceReplyModel record, inferenceReplyCreatedAt record,
+            inferenceRemoteModel record, inferenceRemoteHost record)
+          expected = (Just "fixture", Just "2026-01-02T03:04:05.123Z", Just "original", Just "https://example.test")
+      generateSingle <- right (singleResponse (prepareNativeGenerate options Nothing Nothing generate) 200)
+      chatSingle <- right (singleResponse (prepareNativeChat options Nothing chat) 200)
+      generateFinal <- right (interpretBody generateSingle genDone)
+      chatFinal <- right (interpretBody chatSingle chatDone)
+      origin generateFinal `shouldBe` expected
+      origin chatFinal `shouldBe` expected
+      evalCount (generateMetrics (nativeGenerateCompletion (inferenceReplyValue generateFinal))) `shouldBe` Just 3
+      chatContent (finalMessage (inferenceReplyValue chatFinal)) `shouldBe` "end"
+      generateStream <- right (streamResponse (prepareNativeGenerateStream options Nothing Nothing generate) 200)
+      chatStream <- right (streamResponse (prepareNativeChatStream options Nothing chat) 200)
+      case (generateStream ("{" <> metadata <> "\"response\":\"part\",\"done\":false}"), generateStream genDone) of
+        (Right (Progress part), Right (Terminal final)) -> do
+          origin part `shouldBe` expected
+          origin final `shouldBe` expected
+          generateContent (inferenceReplyValue part) `shouldBe` "part"
+        _ -> expectationFailure "expected Generate progress and terminal records"
+      case (chatStream ("{" <> metadata <> "\"message\":{\"role\":\"assistant\",\"content\":\"part\"},\"done\":false}"),
+            chatStream chatDone) of
+        (Right (Progress part), Right (Terminal final)) -> do
+          origin part `shouldBe` expected
+          origin final `shouldBe` expected
+          chatContent (inferenceReplyValue part) `shouldBe` "part"
+        _ -> expectationFailure "expected Chat progress and terminal records"
+      local <- right (interpretBody generateSingle "{\"done\":true,\"done_reason\":\"load\"}")
+      origin local `shouldBe` (Nothing, Nothing, Nothing, Nothing)
+      let malformedRemote = "{\"done\":true,\"remote_host\":[\"https://example.test\"]}"
+      (const () <$> interpretBody generateSingle malformedRemote) `shouldSatisfy` malformed
+      (const () <$> interpretBody chatSingle malformedRemote) `shouldSatisfy` malformed
+      oldGenerate <- right (singleResponse (prepareGenerate ConfiguredServer generate) 200)
+      oldChat <- right (singleResponse (prepareChat ConfiguredServer chat) 200)
+      (doneReason . generateMetrics <$> interpretBody oldGenerate malformedRemote) `shouldBe` Right Nothing
+      (doneReason . chatMetrics <$> interpretBody oldChat malformedRemote) `shouldBe` Right Nothing
+
+    it "selects a modern embedding runner for text, mixed media and load-only input" $ do
+      model <- fixtureModel
+      runner <- just (nonEmptyText "ggml")
+      prompt <- just (nonEmptyText "hello")
+      media <- right (mediaItem Nothing (Just "\NUL") Nothing)
+      let options = defaultEmbedOptions {embedDimensions = Just 1, embedTruncate = Just False}
+      forM_ [(TextInput (TextOne prompt), "\"hello\"", "{\"embeddings\":[[0.125]]}", [[0.125]]),
+             (MediaBatch (EmbedText "" :| [EmbedMedia media]), "[\"\",{\"image\":\"AA==\"}]",
+              "{\"embeddings\":[[-0.125],[0.25]]}", [[-0.125], [0.25]]),
+             (EmptyBatch, "[]", "{\"model\":\"fixture\",\"embeddings\":[]}", [])] $ \(input, encoded, raw, expected) -> do
+        request <- right (embedInput model input options)
+        operation <- right (prepareEmbedWithRunner runner request)
+        checkJSON (singleRequest operation) ConfiguredServer "/api/embed" $ JSONBytes
+          ("{\"model\":\"fixture\",\"input\":" <> encoded <> ",\"truncate\":false,\"dimensions\":1,\"runner\":\"ggml\"}")
+        (const () <$> singleResponse operation 413) `shouldBe` Left (UnexpectedStatus 413)
+        body <- right (singleResponse operation 200)
+        reply <- right (interpretBody body raw)
+        vectors (replyValue reply) `shouldBe` expected
+        replyBytes reply `shouldBe` raw
+        interpretBody body "{\"embeddings\":[[null]]}" `shouldSatisfy` malformed
+
+    it "projects catalogue capabilities and correlates running rows with their runners" $ do
+      let tags = prepareNativeTags ConfiguredServer
+          rawTags = "{\"models\":[{\"name\":\"fixture\",\"capabilities\":[\"completion\",\"vision\"],"
+            <> "\"details\":{\"runner\":\"mlx\",\"context_length\":8192,\"embedding_length\":256}}]}"
+          rawPS = "{\"models\":[{\"model\":\"fixture\",\"runner\":\"mlx\",\"context_length\":8192},"
+            <> "{\"model\":\"fixture\",\"runner\":\"llamacpp\",\"context_length\":4096}]}"
+      singleRequest tags `shouldBe` singleRequest (prepareTags ConfiguredServer)
+      singleRequest prepareNativePS `shouldBe` singleRequest preparePS
+      tagsBody <- right (singleResponse tags 200)
+      psBody <- right (singleResponse prepareNativePS 200)
+      tagsReply <- right (interpretBody tagsBody rawTags)
+      psReply <- right (interpretBody psBody rawPS)
+      replyBytes tagsReply `shouldBe` rawTags
+      replyBytes psReply `shouldBe` rawPS
+      map (\entry -> (availableName (nativeTagModel entry), nativeTagCapabilities entry,
+             showDetailsRunner <$> nativeTagDetails entry, showEmbeddingLength <$> nativeTagDetails entry))
+          (replyValue tagsReply)
+        `shouldBe` [(Just "fixture", Just ["completion", "vision"], Just (Just "mlx"), Just (Just 256))]
+      map (\entry -> (runningModel (nativeRunningModel entry), nativeRunningRunner entry,
+             runningContext (nativeRunningModel entry))) (replyValue psReply)
+        `shouldBe` [(Just "fixture", Just "mlx", Just 8192), (Just "fixture", Just "llamacpp", Just 4096)]
+      interpretBody tagsBody "{\"models\":[{\"capabilities\":[\"vision\",null]}]}" `shouldSatisfy` malformed
+      interpretBody psBody "{\"models\":[{\"runner\":true}]}" `shouldSatisfy` malformed
+
+    it "preserves structured System One state and instructions and binds them to the submitted questions" $ do
+      model <- fixtureModel
+      runner <- just (nonEmptyText "mlx")
+      state <- just (mkState "text")
+      let rawState = "{ \"z\":-0.00e+2, \"a\":[\"latest\"] }"
+          rawQuestions = "{ \"z\":{\"type\":\"noul\",\"instructions\":[\"object\",{\"a\":1}]},"
+            <> "\"a\":{\"type\":\"noul\",\"instructions\":\"text\"} }"
+          oldQuestions = "{\"\\u007a\":{\"type\":\"noul\",\"instructions\":\"text\"},"
+            <> "\"a\":{\"type\":\"noul\",\"instructions\":\"text\"}}"
+          raw = " { \"model\":\"fixture\",\"answers\":{\"z\":{\"type\":\"noul\",\"noul\":0.25},"
+            <> "\"a\":{\"type\":\"noul\",\"noul\":0.75}},\"usage\":{\"input_tokens\":5,\"output_tokens\":2},"
+            <> "\"prompt_eval_cached_count\":0 } "
+      questions <- right (parseQuestions oldQuestions)
+      let oldRequest = mkSystemOneRequest model state questions [] Nothing
+          legacy = prepareSystemOne ConfiguredServer oldRequest
+          adapted = prepareNativeSystemOne Nothing (nativeSystemOneFromRequest oldRequest)
+          reversed = "{\"model\":\"fixture\",\"answers\":{\"a\":{\"type\":\"noul\",\"noul\":0.75},"
+            <> "\"z\":{\"type\":\"noul\",\"noul\":0.25}},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}"
+          expected = [("z", NativeNoulAnswer 0.25), ("a", NativeNoulAnswer 0.75)]
+      singleRequest adapted `shouldBe` singleRequest legacy
+      legacyBody <- right (singleResponse legacy 200)
+      adaptedBody <- right (singleResponse adapted 200)
+      (systemOneAnswers <$> interpretBody legacyBody raw) `shouldBe`
+        Right [("a", NoulAnswer 0.75), ("z", NoulAnswer 0.25)]
+      adaptedReply <- right (interpretBody adaptedBody reversed)
+      nativeDecisionAnswers (replyValue adaptedReply) `shouldBe` expected
+      replyBytes adaptedReply `shouldBe` reversed
+      structured <- right (nativeSystemOneRequest model rawState rawQuestions [] Nothing)
+      let operation = prepareNativeSystemOne (Just runner) structured
+      checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone" $ JSONBytes
+        ("{\"runner\":\"mlx\",\"model\":\"fixture\",\"state\":" <> LBS.fromStrict rawState
+          <> ",\"questions\":" <> LBS.fromStrict rawQuestions <> "}")
+      body <- right (singleResponse operation 200)
+      reply <- right (interpretBody body raw)
+      replyBytes reply `shouldBe` raw
+      nativeDecisionCachedTokens (replyValue reply) `shouldBe` Just 0
+      nativeDecisionAnswers (replyValue reply) `shouldBe` expected
+      let missingAnswer = "{\"model\":\"fixture\",\"answers\":{\"z\":{\"type\":\"noul\",\"noul\":0.25}},"
+            <> "\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+          counts count = "{\"model\":\"fixture\",\"answers\":{\"z\":{\"type\":\"noul\",\"noul\":0.25},"
+            <> "\"a\":{\"type\":\"noul\",\"noul\":0.75}},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}"
+            <> count <> "}"
+      interpretBody body missingAnswer `shouldSatisfy` malformed
+      fmap (nativeDecisionCachedTokens . replyValue) (interpretBody body (counts "")) `shouldBe` Right Nothing
+      fmap (nativeDecisionCachedTokens . replyValue)
+        (interpretBody body (counts ",\"prompt_eval_cached_count\":9223372036854775807"))
+        `shouldBe` Right (Just maxBound)
+      forM_ ["-1", "9223372036854775808", "1.5", "1e70000", "\"4\""] $ \invalid ->
+        interpretBody body (counts (",\"prompt_eval_cached_count\":" <> invalid)) `shouldSatisfy` malformed
+      forM_ ["", "{\"a\":1,\"a\":2}", "[1] trailing"] $ \invalid ->
+        (const () <$> nativeSystemOneRequest model invalid rawQuestions [] Nothing) `shouldSatisfy` isLeft
+      (const () <$> nativeSystemOneRequest model rawState
+        "{\"z\":{\"type\":\"noul\",\"instructions\":{\"step\":1,\"step\":2}}}" [] Nothing) `shouldSatisfy` isLeft
+
+    it "preserves omitted instructions for the D3 and AutoTrust score scales" $ do
+      model <- fixtureModel
+      -- D3 accepts two levels and AutoTrust requires six.
+      let rawState = "\"x\""
+          fixtures =
+            [ ( "[\"low\",\"high\"]", "{\"0\":\"low\",\"1\":\"high\"}", "{\"0\":0,\"1\":1}", "1"
+              , NativeScoreAnswer 1 (map String ["low", "high"]) [0, 1] 1 )
+            , ( "[\"zero\",\"one\",\"two\",\"three\",\"four\",\"five\"]"
+              , "{\"0\":\"zero\",\"1\":\"one\",\"2\":\"two\",\"3\":\"three\",\"4\":\"four\",\"5\":\"five\"}"
+              , "{\"0\":0,\"1\":0,\"2\":0,\"3\":0,\"4\":0,\"5\":1}", "5"
+              , NativeScoreAnswer 5 (map String ["zero", "one", "two", "three", "four", "five"]) [0, 0, 0, 0, 0, 1] 1 )
+            ]
+      forM_ fixtures $ \(criteria, legend, probabilities, score, answer) -> do
+        let questions = "{ \"rating\":{\"type\":\"score\",\"criteria\":" <> criteria <> "} }"
+            response = "{\"model\":\"fixture\",\"answers\":{\"rating\":{\"type\":\"score\",\"score\":" <> score
+              <> ",\"legend\":" <> legend <> ",\"probabilities\":" <> probabilities <> ",\"confidence\":1}},"
+              <> "\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+        (const () <$> parseQuestions questions) `shouldSatisfy` isLeft
+        request <- right (nativeSystemOneRequest model rawState questions [] Nothing)
+        let operation = prepareNativeSystemOne Nothing request
+        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+          (JSONBytes ("{\"model\":\"fixture\",\"state\":\"x\",\"questions\":" <> LBS.fromStrict questions <> "}"))
+        body <- right (singleResponse operation 200)
+        reply <- right (interpretBody body response)
+        replyValue reply `shouldBe` NativeSystemOneReply model [("rating", answer)] (SystemOne.Usage 5 1) Nothing
+        replyBytes reply `shouldBe` response
+
+    it "preserves JSON score criteria and exposes Clef and Kev legends in scale order" $ do
+      model <- fixtureModel
+      let rawQuestions criteria = "{ \"rating\":{\"type\":\"score\",\"instructions\":\"Rate\",\"criteria\":" <> criteria <> "} }"
+          response score legend probabilities confidence =
+            "{\"model\":\"fixture\",\"answers\":{\"rating\":{\"type\":\"score\",\"score\":" <> score
+            <> ",\"legend\":" <> legend <> ",\"probabilities\":" <> probabilities <> ",\"confidence\":" <> confidence
+            <> "}},\"usage\":{\"input_tokens\":123,\"output_tokens\":0}}"
+          fixtures =
+            [ ( "[ null, { \"text\" : \"H\\u0069gh\" } ]"
+              , response "0.875" "{\"1\":{\"text\":\"High\"},\"0\":null}" "{\"1\":0.875,\"0\":0.125}" "0.5"
+              , NativeScoreAnswer 0.875 [Null, Aeson.object ["text" .= String "High"]] [0.125, 0.875] 0.5 )
+            , ( "[\"low\", null, { \"high\" : true }]"
+              , response "1" "{\"2\":\"high: True\",\"0\":\"low\",\"1\":\"\"}"
+                  "{\"2\":0.2119,\"0\":0.2119,\"1\":0.5761}" "0.3642"
+              , NativeScoreAnswer 1 (map String ["low", "", "high: True"]) [0.2119, 0.5761, 0.2119] 0.3642 )
+            ]
+      forM_ fixtures $ \(criteria, wire, answer) -> do
+        let questions = rawQuestions criteria
+        (const () <$> parseQuestions questions) `shouldSatisfy` isLeft
+        request <- right (nativeSystemOneRequest model "null" questions [] Nothing)
+        let operation = prepareNativeSystemOne Nothing request
+        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+          (JSONBytes ("{\"model\":\"fixture\",\"state\":null,\"questions\":" <> LBS.fromStrict questions <> "}"))
+        body <- right (singleResponse operation 200)
+        reply <- right (interpretBody body wire)
+        replyValue reply `shouldBe` NativeSystemOneReply model [("rating", answer)] (SystemOne.Usage 123 0) Nothing
+        replyBytes reply `shouldBe` wire
+      request <- right (nativeSystemOneRequest model "null" (rawQuestions "[null,{\"high\":true}]") [] Nothing)
+      body <- right (singleResponse (prepareNativeSystemOne Nothing request) 200)
+      let legend = "{\"0\":null,\"1\":{\"high\":true}}"
+          probabilities = "{\"0\":0,\"1\":1}"
+      forM_
+        [ response "1" "{\"0\":null}" probabilities "1"
+        , response "1" "{\"0\":null,\"2\":{\"high\":true}}" probabilities "1"
+        , response "1" "{\"0\":null,\"0\":null,\"1\":{\"high\":true}}" probabilities "1"
+        , response "1" legend "{\"0\":0,\"2\":1}" "1"
+        , response "1.01" legend probabilities "1"
+        , "{\"model\":\"fixture\",\"answers\":{\"rating\":{\"type\":\"noul\",\"noul\":0.75}},"
+            <> "\"usage\":{\"input_tokens\":123,\"output_tokens\":0}}"
+        ] $ \invalid -> interpretBody body invalid `shouldSatisfy` malformed
+      forM_ ["null", "{}", "[]", "[{\"nested\":true,\"nested\":false}]"] $ \invalid ->
+        (const () <$> nativeSystemOneRequest model "null" (rawQuestions invalid) [] Nothing) `shouldSatisfy` isLeft
+
+    it "preserves Kev scalar state and instructions as submitted JSON" $ do
+      model <- fixtureModel
+      let response = "{\"model\":\"fixture\",\"answers\":{\"urgent\":{\"type\":\"noul\",\"noul\":0.8808}},"
+            <> "\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+          expected = NativeSystemOneReply model [("urgent", NativeNoulAnswer 0.8808)] (SystemOne.Usage 5 1) Nothing
+      forM_ [("true", "\"Urgent?\""), ("false", "true"), (" -0.00e+2 ", "1"), ("null", "null")] $ \(state, instructions) -> do
+        let questions = "{\"urgent\":{\"type\":\"noul\",\"instructions\":" <> instructions <> "}}"
+        (const () <$> parseStateJSON state) `shouldSatisfy` isLeft
+        request <- right (nativeSystemOneRequest model state questions [] Nothing)
+        let operation = prepareNativeSystemOne Nothing request
+        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone" (JSONBytes
+          ("{\"model\":\"fixture\",\"state\":" <> LBS.fromStrict state <> ",\"questions\":" <> LBS.fromStrict questions <> "}"))
+        body <- right (singleResponse operation 200)
+        reply <- right (interpretBody body response)
+        replyValue reply `shouldBe` expected
+        replyBytes reply `shouldBe` response
+
+    it "preserves JSON-valued System One choice descriptions and binds the reply to the submitted keys" $ do
+      model <- fixtureModel
+      let rawQuestions = "{ \"selection\": {\"type\":\"choice\",\"instructions\":\"Pick\","
+            <> "\"criteria\": {\"late\":{\"weight\": 1.00e+0}, \"early\":[\"now\",true]} } }"
+          response answer = "{\"model\":\"fixture\",\"answers\":{\"selection\":" <> answer
+            <> "},\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+          choice probabilities = "{\"type\":\"choice\",\"choice\":\"late\",\"probabilities\":" <> probabilities
+            <> ",\"confidence\":0.5}"
+          replyWire = response (choice "{\"late\":0.75,\"early\":0.25}")
+          expected = NativeSystemOneReply model
+            [("selection", NativeChoiceAnswer "late" [("early", 0.25), ("late", 0.75)] 0.5)] (SystemOne.Usage 5 1) Nothing
+      (const () <$> parseQuestions rawQuestions) `shouldSatisfy` isLeft
+      request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
+      let operation = prepareNativeSystemOne Nothing request
+      checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+        (JSONBytes ("{\"model\":\"fixture\",\"state\":\"state\",\"questions\":" <> LBS.fromStrict rawQuestions <> "}"))
+      body <- right (singleResponse operation 200)
+      reply <- right (interpretBody body replyWire)
+      replyValue reply `shouldBe` expected
+      replyBytes reply `shouldBe` replyWire
+      forM_ [choice "{\"late\":0.75,\"other\":0.25}", "{\"type\":\"noul\",\"noul\":0.75}"] $ \answer ->
+        interpretBody body (response answer) `shouldSatisfy` malformed
+      forM_ ["[]", "null", "{}", "{\" \":null}", "{\"\\u0085\":null}"] $ \criteria ->
+        (const () <$> nativeSystemOneRequest model "\"state\""
+          ("{\"selection\":{\"type\":\"choice\",\"criteria\":" <> criteria <> "}}") [] Nothing)
+          `shouldSatisfy` isLeft
+
+    it "preserves JSON-valued System One noul descriptions and decodes the typed answer" $ do
+      model <- fixtureModel
+      let rawQuestions criteria = "{ \"approved\": {\"type\":\"noul\",\"instructions\":\"Approved?\","
+            <> "\"criteria\":" <> criteria <> "} }"
+          structured = " {\"true\": {\"test\":\"ready\"}, \"false\":[null,0]} "
+          response answer = "{\"model\":\"fixture\",\"answers\":{\"approved\":" <> answer
+            <> "},\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+          replyWire = response "{\"type\":\"noul\",\"noul\":0.625}"
+          expected = NativeSystemOneReply model [("approved", NativeNoulAnswer 0.625)] (SystemOne.Usage 5 1) Nothing
+      (const () <$> parseQuestions (rawQuestions structured)) `shouldSatisfy` isLeft
+      forM_ [structured, "null", "{}"] $ \criteria -> do
+        let questions = rawQuestions criteria
+        request <- right (nativeSystemOneRequest model "\"state\"" questions [] Nothing)
+        let operation = prepareNativeSystemOne Nothing request
+        checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+          (JSONBytes ("{\"model\":\"fixture\",\"state\":\"state\",\"questions\":" <> LBS.fromStrict questions <> "}"))
+        body <- right (singleResponse operation 200)
+        reply <- right (interpretBody body replyWire)
+        replyValue reply `shouldBe` expected
+        replyBytes reply `shouldBe` replyWire
+        interpretBody body (response "{\"type\":\"choice\",\"choice\":\"true\",\"probabilities\":{\"true\":1},\"confidence\":1}")
+          `shouldSatisfy` malformed
+      forM_ ["[]", "false", "{\"true\":null,\"other\":{}}"] $ \criteria ->
+        (const () <$> nativeSystemOneRequest model "\"state\"" (rawQuestions criteria) [] Nothing)
+          `shouldSatisfy` isLeft
+
+    it "accepts Kev rounding for six System One choices and still validates the distribution" $ do
+      model <- fixtureModel
+      state <- just (mkState "text")
+      let keys = ["a", "b", "c", "d", "e", "f"]
+          member key value = "\"" <> key <> "\":" <> value
+          object members = "{" <> Char8.intercalate "," members <> "}"
+          rawQuestions = "{\"question\":{\"type\":\"choice\",\"instructions\":\"Pick\",\"criteria\":"
+            <> object [member key "null" | key <- keys] <> "}}"
+          response probabilities = "{\"model\":\"fixture\",\"answers\":{\"question\":{\"type\":\"choice\",\"choice\":\"a\","
+            <> "\"probabilities\":" <> object [member key value | (key, value) <- probabilities]
+            <> ",\"confidence\":0}},\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+          equal = [(key, "0.1667") | key <- keys]
+          expected = [("question", NativeChoiceAnswer "a" [(Text.decodeUtf8 key, 0.1667) | key <- keys] 0)]
+      questions <- right (parseQuestions rawQuestions)
+      let legacyRequest = mkSystemOneRequest model state questions [] Nothing
+      legacy <- right (singleResponse (prepareSystemOne ConfiguredServer legacyRequest) 200)
+      interpretBody legacy (response equal) `shouldBe` Left (MalformedResponse "Error in $: probabilities must sum to one")
+      native <- right (nativeSystemOneRequest model "\"text\"" rawQuestions [] Nothing)
+      forM_ [native, nativeSystemOneFromRequest legacyRequest] $ \request -> do
+        body <- right (singleResponse (prepareNativeSystemOne Nothing request) 200)
+        reply <- right (interpretBody body (response equal))
+        nativeDecisionAnswers (replyValue reply) `shouldBe` expected
+        replyBytes reply `shouldBe` response equal
+        forM_
+          [ ("a", "0.1668") : drop 1 equal
+          , ("a", "0.1667") : [(key, "0.1666") | key <- drop 1 keys]
+          ] $ \boundary -> interpretBody body (response boundary) `shouldSatisfy` isRight
+        forM_
+          [ drop 1 equal
+          , ("g", "0.1667") : drop 1 equal
+          , ("a", "1.0001") : [(key, "0") | key <- drop 1 keys]
+          , ("a", "1") : ("b", "-0.0001") : [(key, "0") | key <- drop 2 keys]
+          , ("a", "0.1666") : ("b", "0.1668") : drop 2 equal
+          , ("a", "0.1669") : drop 1 equal
+          , [(key, "0.1666") | key <- keys]
+          ] $ \invalid -> interpretBody body (response invalid) `shouldSatisfy` malformed
+
+    it "keeps the fixed System One tolerance for off-grid probabilities" $ do
+      model <- fixtureModel
+      let keys = [Char8.pack (show index) | index <- [0 .. 254 :: Int]]
+          object value = "{" <> Char8.intercalate "," ["\"" <> key <> "\":" <> value | key <- keys] <> "}"
+          rawQuestions = "{\"question\":{\"type\":\"choice\",\"instructions\":\"Pick\",\"criteria\":"
+            <> object "null" <> "}}"
+          response value = "{\"model\":\"fixture\",\"answers\":{\"question\":{\"type\":\"choice\",\"choice\":\"0\","
+            <> "\"probabilities\":" <> object value
+            <> ",\"confidence\":0}},\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+      request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
+      body <- right (singleResponse (prepareNativeSystemOne Nothing request) 200)
+      interpretBody body (response "0.00392157") `shouldSatisfy` isRight
+      interpretBody body (response "3.900e-3") `shouldSatisfy` isRight
+      (() <$ interpretBody body (response "0.00397")) `shouldSatisfy` malformed
+
+    it "accepts Kev rounding in a System One score and checks its ordered legend" $ do
+      model <- fixtureModel
+      let rawQuestions = "{\"rating\":{\"type\":\"score\",\"instructions\":\"Rate\","
+            <> "\"criteria\":[\"zero\",\"one\",\"two\",\"three\",\"four\",\"five\"]}}"
+          response first = "{\"model\":\"fixture\",\"answers\":{\"rating\":{\"type\":\"score\",\"score\":2.5,"
+            <> "\"legend\":{\"0\":\"" <> first <> "\",\"1\":\"one\",\"2\":\"two\",\"3\":\"three\",\"4\":\"four\",\"5\":\"five\"},"
+            <> "\"probabilities\":{\"0\":0.1667,\"1\":0.1667,\"2\":0.1667,\"3\":0.1667,\"4\":0.1667,\"5\":0.1667},"
+            <> "\"confidence\":0}},\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+          expected = [("rating", NativeScoreAnswer 2.5 (map String ["zero", "one", "two", "three", "four", "five"])
+            (replicate 6 0.1667) 0)]
+      request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
+      body <- right (singleResponse (prepareNativeSystemOne Nothing request) 200)
+      reply <- right (interpretBody body (response "zero"))
+      nativeDecisionAnswers (replyValue reply) `shouldBe` expected
+      interpretBody body (response "five") `shouldSatisfy` malformed
+
+    it "preserves raw score labels and accepts the ordered Strands legend" $ do
+      model <- fixtureModel
+      let rawQuestions = "{\"rating\":{\"type\":\"score\",\"instructions\":{\"rule\":\"Rate\"},"
+            <> "\"criteria\":[\" low \",\"\\u0085high\\u2028\"]}}"
+          response legend = "{\"model\":\"fixture\",\"answers\":{\"rating\":{\"type\":\"score\",\"score\":1,"
+            <> "\"legend\":" <> legend <> ",\"probabilities\":{\"0\":0,\"1\":1},"
+            <> "\"confidence\":1}},\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+      request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
+      let operation = prepareNativeSystemOne Nothing request
+      checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+        (JSONBytes ("{\"model\":\"fixture\",\"state\":\"state\",\"questions\":" <> LBS.fromStrict rawQuestions <> "}"))
+      body <- right (singleResponse operation 200)
+      forM_ [("{\"0\":\"low\",\"1\":\"high\"}", ["low", "high"]),
+             ("{\"0\":\" low \",\"1\":\"\\u0085high\\u2028\"}", [" low ", "\x85high\x2028"])] $ \(legend, labels) -> do
+        reply <- right (interpretBody body (response legend))
+        nativeDecisionAnswers (replyValue reply)
+          `shouldBe` [("rating", NativeScoreAnswer 1 (map String labels) [0, 1] 1)]
+        replyBytes reply `shouldBe` response legend
+      forM_ ["{\"0\":\"high\",\"1\":\"low\"}", "{\"0\":\"other\",\"1\":\"high\"}", "{\"0\":null,\"1\":\"high\"}",
+             "{\"0\":\"low\",\"1\":\"\\u0085high\\u2028\"}", "{\"0\":\"low\",\"2\":\"high\"}"] $ \invalid ->
+        interpretBody body (response invalid) `shouldSatisfy` malformed
+
+    it "preserves a System One score rounded above the upper endpoint by Strands" $ do
+      model <- fixtureModel
+      let rawQuestions = "{\"rating\":{\"type\":\"score\",\"instructions\":\"Rate\","
+            <> "\"criteria\":[\"zero\",\"one\",\"two\",\"three\",\"four\",\"five\",\"six\"]}}"
+          labels = ["zero", "one", "two", "three", "four", "five", "six"]
+          -- The pinned scorer rounds this weighted sum above 6 for float32
+          -- logits [-100, -100, -100, -100, -100, -36.8, 0].
+          response score = "{\"model\":\"fixture\",\"answers\":{\"rating\":{\"type\":\"score\",\"score\":" <> score
+            <> ",\"legend\":{\"0\":\"zero\",\"1\":\"one\",\"2\":\"two\",\"3\":\"three\",\"4\":\"four\",\"5\":\"five\",\"6\":\"six\"},"
+            <> "\"probabilities\":{\"0\":3.720075976020836e-44,\"1\":3.720075976020836e-44,"
+            <> "\"2\":3.720075976020836e-44,\"3\":3.720075976020836e-44,\"4\":3.720075976020836e-44,"
+            <> "\"5\":1.0422295857173558e-16,\"6\":1},\"confidence\":0.9999999999999985}},"
+            <> "\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}"
+          probabilities = replicate 5 3.720075976020836e-44 <> [1.0422295857173558e-16, 1]
+      request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
+      body <- right (singleResponse (prepareNativeSystemOne Nothing request) 200)
+      forM_ [("6", 6), ("6.000000000000001", 6.000000000000001)] $ \(wire, score) -> do
+        reply <- right (interpretBody body (response wire))
+        nativeDecisionAnswers (replyValue reply)
+          `shouldBe` [("rating", NativeScoreAnswer score (map String labels) probabilities 0.9999999999999985)]
+        replyBytes reply `shouldBe` response wire
+      forM_ ["6.000000000001", "6.01", "-1e-16"] $ \invalid ->
+        interpretBody body (response invalid) `shouldSatisfy` malformed
+
+    it "binds a one-option choice and an eleven-level score without broadening the legacy builder" $ do
+      model <- fixtureModel
+      let indices = [Char8.pack (show index) | index <- [0 .. 10 :: Int]]
+          label index = "\"level " <> index <> "\""
+          object value = "{" <> Char8.intercalate "," ["\"" <> index <> "\":" <> value index | index <- indices] <> "}"
+          choice = "{\"selection\":{\"type\":\"choice\",\"instructions\":\"Pick\",\"criteria\":{\"only\":null}}"
+          score = "\"rating\":{\"type\":\"score\",\"instructions\":\"Rate\",\"criteria\":["
+            <> Char8.intercalate "," (map label indices) <> "]}"
+          rawQuestions = choice <> "," <> score <> "}"
+          response value = "{\"model\":\"fixture\",\"answers\":{\"rating\":{\"type\":\"score\",\"score\":" <> value
+            <> ",\"legend\":" <> object label <> ",\"probabilities\":"
+            <> object (\index -> if index == "10" then "1" else "0") <> ",\"confidence\":1},"
+            <> "\"selection\":{\"type\":\"choice\",\"choice\":\"only\",\"probabilities\":{\"only\":1},\"confidence\":1}},"
+            <> "\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}"
+      forM_ [choice <> "}", "{" <> score <> "}"] $ \legacyQuestions ->
+        (const () <$> parseQuestions legacyQuestions) `shouldSatisfy` isLeft
+      request <- right (nativeSystemOneRequest model "\"state\"" rawQuestions [] Nothing)
+      let operation = prepareNativeSystemOne Nothing request
+      checkJSON (singleRequest operation) ConfiguredServer "/v1/systemone"
+        (JSONBytes ("{\"model\":\"fixture\",\"state\":\"state\",\"questions\":" <> LBS.fromStrict rawQuestions <> "}"))
+      body <- right (singleResponse operation 200)
+      reply <- right (interpretBody body (response "1e1"))
+      nativeDecisionAnswers (replyValue reply)
+        `shouldBe` [ ("selection", NativeChoiceAnswer "only" [("only", 1)] 1)
+                   , ("rating", NativeScoreAnswer 10 [String ("level " <> Text.decodeUtf8 index) | index <- indices]
+                       (replicate 10 0 <> [1]) 1) ]
+      interpretBody body (response "9.999") `shouldSatisfy` isRight
+      forM_ ["10.0001", "11", "-0.1", "1e65535"] $ \invalid ->
+        interpretBody body (response invalid) `shouldSatisfy` malformed
+
+    it "rejects success fields in a System One error envelope" $ do
+      model <- fixtureModel
+      request <- right (nativeSystemOneRequest model "\"state\""
+        "{\"question\":{\"type\":\"noul\",\"instructions\":\"text\"}}" [] Nothing)
+      body <- right (singleResponse (prepareNativeSystemOne Nothing request) 200)
+      interpretBody body "{\"error\":\"decision failed\"}" `shouldBe` Left (ProviderError "decision failed")
+      forM_ ["\"prompt_eval_cached_count\":-1", "\"prompt_eval_cached_count\":0", "\"prompt_eval_cached_count\":null",
+             "\"model\":\"fixture\"", "\"answers\":{}", "\"usage\":{}"] $ \successField ->
+        interpretBody body ("{\"error\":\"decision failed\"," <> successField <> "}") `shouldSatisfy` malformed
+
+    it "selects an HTTP Create failure before progress and reads an error record after progress" $ do
+      model <- fixtureModel
+      invalid <- right (parseCreateConfig "{\"list\":[\"\"]}")
+      config <- right (parseCreateConfig "{\"list\":[\"fixture-mlx\"]}")
+      safetensors <- right (parseCreateConfig ("{\"files\":{\"model.safetensors\":\"sha256:" <> BS.replicate 64 97 <> "\"}}"))
+      let beforeProgress = "{\"error\":\"manifest list contains an empty model\"}"
+          afterProgress = "{\"error\":\"manifest list entry fixture-mlx is already a manifest list\"}"
+      (const () <$> streamResponse (prepareCreateStream model invalid) 400) `shouldBe` Left (UnexpectedStatus 400)
+      (const () <$> singleResponse (prepareCreate model invalid) 400) `shouldBe` Left (UnexpectedStatus 400)
+      (const () <$> streamResponse (prepareCreateStream model safetensors) 503) `shouldBe` Left (UnexpectedStatus 503)
+      decodeNativeError beforeProgress `shouldBe` Right (NativeError "manifest list contains an empty model" Nothing Nothing Nothing)
+      decode <- right (streamResponse (prepareCreateStream model config) 200)
+      limit <- just (positiveByteCount 128)
+      interpretStream limit decode (progressStatus . replyValue) (const (Completed "success" Nothing)) False
+        ["{\"status\":\"reading manifest fixture-mlx\"}\n" <> afterProgress <> "\n"]
+        `shouldBe` (["reading manifest fixture-mlx"],
+          Left (ProtocolFailure (ProviderError "manifest list entry fixture-mlx is already a manifest list")))
+      decodeNativeError afterProgress
+        `shouldBe` Right (NativeError "manifest list entry fixture-mlx is already a manifest list" Nothing Nothing Nothing)
+
+    it "selects HTTP 500 for early Pull and Push failures and reads an error record after progress" $ do
+      model <- fixtureModel
+      let operations = [preparePullStream (PullInput model Nothing False), preparePushStream (PushInput model False)]
+          failure = "{\"error\":\"registry unavailable\"}"
+      limit <- just (positiveByteCount 128)
+      forM_ operations $ \operation -> do
+        (const () <$> streamResponse operation 500) `shouldBe` Left (UnexpectedStatus 500)
+        decode <- right (streamResponse operation 200)
+        interpretStream limit decode (progressStatus . replyValue) (const (Completed "success" Nothing)) False
+          ["{\"status\":\"transferring manifest\"}\n" <> failure <> "\n"]
+          `shouldBe` (["transferring manifest"], Left (ProtocolFailure (ProviderError "registry unavailable")))
+
+    it "projects remote-backed Chat and Generate status errors and sign-in errors" $ do
+      model <- fixtureModel
+      let controls = defaultInferenceControls
+          chat = prepareNativeChat controls Nothing (chatInput model [userMessage "prompt"] defaultChatOptions)
+          generate = prepareNativeGenerate controls Nothing Nothing (generateInput model "prompt" "" defaultGenerateOptions)
+          remoteFailure = "{\"StatusCode\":429,\"Status\":\"429 Too Many Requests\",\"error\":\"rate limited\"}"
+      (const () <$> singleResponse chat 429) `shouldBe` Left (UnexpectedStatus 429)
+      (const () <$> singleResponse generate 429) `shouldBe` Left (UnexpectedStatus 429)
+      decodeNativeError remoteFailure `shouldBe` Right (NativeError "rate limited" (Just 429) (Just "429 Too Many Requests") Nothing)
+      decodeNativeError "{\"error\":\"unauthorized\",\"signin_url\":\"https://example.test/sign-in\"}"
+        `shouldBe` Right (NativeError "unauthorized" Nothing Nothing (Just "https://example.test/sign-in"))
+      decodeNativeError "{\"error\":\"plain error\",\"status\":503}"
+        `shouldBe` Right (NativeError "plain error" Nothing Nothing Nothing)
+      forM_ ["200", "600", "-1", "400.5", "1e70000", "\"503\"", "null", "503,\"StatusCode\":400"] $ \invalid ->
+        decodeNativeError ("{\"error\":\"failed\",\"StatusCode\":" <> invalid <> "}") `shouldSatisfy` malformed
+      forM_ ["429", "null"] $ \invalid ->
+        decodeNativeError ("{\"error\":\"failed\",\"StatusCode\":429,\"Status\":" <> invalid <> "}") `shouldSatisfy` malformed
+
   describe "prepared inference" $ do
     it "binds exact bytes, destination, status and single/stream mode for both endpoints" $ do
       model <- fixtureModel

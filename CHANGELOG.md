@@ -4,6 +4,10 @@ These versions record development history before the first Hackage upload.
 
 ## 0.1.2.0
 
+- Audited the 29-route native v0.40.19 profile. Added opt-in runner
+  selection, inference controls and metadata, Chat template tool fields,
+  deprecated Generate continuation, enriched inventory and decision
+  results, and decoding of native error envelopes.
 - Added `prepareLegacyEmbeddings` for `POST /api/embeddings`, with one
   required string prompt and a typed double-precision vector.
 - Added six prepared local account, session and experimental operations,

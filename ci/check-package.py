@@ -30,7 +30,7 @@ PUBLIC_MODULES = LEGACY_PUBLIC_MODULES | {
     "Ollama.Native.Contracts", "Ollama.Native.Framing", "Ollama.Native.Operations",
 }
 HIDDEN_MODULES = LEGACY_HIDDEN_MODULES | {
-    "Ollama.Internal.NativeInference", "Ollama.Internal.NativeModels",
+    "Ollama.Internal.NativeDecision", "Ollama.Internal.NativeInference", "Ollama.Internal.NativeModels",
 }
 LIBRARY_DEPENDENCIES = {
     "aeson", "base", "base64-bytestring", "bytestring",

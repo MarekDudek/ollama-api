@@ -3,6 +3,7 @@
 module Main (main) where
 
 import Control.Monad (unless)
+import Data.Aeson (Value (Null, String), object, (.=))
 import qualified Data.ByteString as BS (ByteString, null)
 import qualified Data.ByteString.Char8 as Char8 (intercalate, pack)
 import Data.List.NonEmpty (NonEmpty ((:|)))
@@ -50,11 +51,67 @@ main = do
   expect "reply bytes and typed projection"
     (replyBytes reply == body && replyValue reply == FetchResult (Just "fixture") Nothing (Just []))
   checkNative model
+  checkPinnedFields model
   checkReadiness
   checkLocalServices
   checkOrdinary model
   mapM_ snd discoveryChecks
   putStrLn "Packaged consumer passed"
+
+checkPinnedFields :: Native.Model -> IO ()
+checkPinnedFields model = do
+  runner <- maybe (fail "fixture runner") pure (Native.nonEmptyText "mlx")
+  let controls = Native.defaultInferenceControls
+        {Native.inferenceRunner = Just runner, Native.inferenceShift = Just False}
+      input = Native.generateInput model "prompt" "" Native.defaultGenerateOptions
+      operation = Ops.prepareNativeGenerate controls Nothing Nothing input
+  expect "packaged opt-in inference request"
+    (snd (Ops.singleRequest operation) == Ops.JSONBytes
+      "{\"model\":\" fixture \",\"prompt\":\"prompt\",\"system\":\"\",\"stream\":false,\"runner\":\"mlx\",\"shift\":false}")
+  body <- checked (Ops.singleResponse operation 200)
+  result <- checked (Ops.interpretBody body
+    "{\"done\":true,\"response\":\"hello\",\"remote_model\":\"provider\",\"remote_host\":\"https://example.test\",\"context\":[11,22]}")
+  let final = Native.inferenceReplyValue result
+      followUp = Ops.prepareNativeGenerateStream controls Nothing (Native.generateContext final) input
+  expect "packaged opt-in inference reply"
+    (Native.inferenceRemoteModel result == Just "provider"
+      && Native.generateContent (Native.finalOutput (Native.nativeGenerateCompletion final)) == "hello"
+      && snd (Ops.streamRequest followUp) == Ops.JSONBytes
+        "{\"model\":\" fixture \",\"prompt\":\"prompt\",\"system\":\"\",\"stream\":true,\"runner\":\"mlx\",\"shift\":false,\"context\":[11,22]}")
+  parameters <- checked (Native.validateObject "{}")
+  let chat = Native.chatInput model [] Native.defaultChatOptions
+      tools = [ Native.NativeToolDefinition "custom" Nothing
+                  (Just (Native.NativeToolFunction (Just "lookup") Nothing (Just parameters)))
+              , Native.NativeToolDefinition "query" Nothing Nothing
+              , Native.NativeToolDefinition "query" Nothing (Just (Native.NativeToolFunction (Just "") Nothing Nothing))
+              ]
+  expect "packaged native Chat tool declaration"
+    (snd (Ops.singleRequest (Ops.prepareNativeChat Native.defaultInferenceControls (Just tools) chat)) == Ops.JSONBytes
+      ("{\"model\":\" fixture \",\"messages\":[],\"stream\":false,\"tools\":["
+        <> "{\"type\":\"custom\",\"function\":{\"name\":\"lookup\",\"parameters\":{}}},"
+        <> "{\"type\":\"query\"},{\"type\":\"query\",\"function\":{\"name\":\"\"}}]}"))
+  let promptChat = Native.chatInput model [Native.userMessage "prompt"] Native.defaultChatOptions
+      singleChat replacement = snd (Ops.singleRequest (Ops.prepareNativeChat Native.defaultInferenceControls replacement promptChat))
+      streamChat replacement = snd (Ops.streamRequest (Ops.prepareNativeChatStream Native.defaultInferenceControls replacement promptChat))
+      chatPrefix = "{\"model\":\" fixture \",\"messages\":[{\"role\":\"user\",\"content\":\"prompt\"}],\"stream\":"
+  mapM_ (\(request, mode) -> do
+      expect "packaged native Chat omits absent tools" (request Nothing == Ops.JSONBytes (chatPrefix <> mode <> "}"))
+      expect "packaged native Chat sends an explicit empty tool array"
+        (request (Just []) == Ops.JSONBytes (chatPrefix <> mode <> ",\"tools\":[]}")))
+    [(singleChat, "false"), (streamChat, "true")]
+  request <- checked (Native.nativeSystemOneRequest model "[]"
+    "{\"fixture\":{\"type\":\"score\",\"instructions\":[\"test\"],\"criteria\":[null,{\"text\":\"High\"}]}}" [] Nothing)
+  let nativeDecision = Ops.prepareNativeSystemOne (Just runner) request
+  expect "packaged configured-server decision request"
+    (Ops.requestPath (fst (Ops.singleRequest nativeDecision)) == "/v1/systemone")
+  decisionBody <- checked (Ops.singleResponse nativeDecision 200)
+  let scoreWire = "{\"model\":\"fixture\",\"answers\":{\"fixture\":{\"type\":\"score\",\"score\":1,"
+        <> "\"legend\":{\"0\":null,\"1\":{\"text\":\"High\"}},\"probabilities\":{\"0\":0,\"1\":1},\"confidence\":1}},"
+        <> "\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}"
+  scoreReply <- checked (Ops.interpretBody decisionBody scoreWire)
+  expect "packaged JSON-valued decision score legend"
+    (replyBytes scoreReply == scoreWire && Native.nativeDecisionAnswers (replyValue scoreReply) ==
+      [("fixture", Native.NativeScoreAnswer 1 [Null, object ["text" .= String "High"]] [0, 1] 1)])
 
 checkNative :: Native.Model -> IO ()
 checkNative model = do

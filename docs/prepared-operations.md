@@ -324,7 +324,8 @@ changes that would require a major version under the Haskell PVP.
 - **Observed upstream.** The local stream writer uses an internal status to
   choose the HTTP status before the first record and serializes error text
   alone on its normal in-band path. The remote-model branch can emit a
-  `signin_url` in an authorization error. The Go and streaming Python SDKs
+  `signin_url` in an authorization error, or `StatusCode`, `Status` and
+  `error` when serializing Go `StatusError`. The Go and streaming Python SDKs
   detect a nonempty error before decoding the success record. Cloud-proxied
   response bodies can originate outside the local Generate handler.
   [Local stream writer](https://github.com/ollama/ollama/blob/8ae8acb81afba9c3c67adf08190964eb7d1207ef/server/routes.go#L2635-L2664) ·
@@ -628,6 +629,94 @@ documented public catalog. `ConfiguredByExecutor` leaves normal configured
 server connection policy with the executor. The same typed views are
 available in both profiles of System One, usage and balance. See the
 [service profile notes](native-coverage.md#decision-account-and-web-profiles).
+
+## Pinned native field options
+
+For configured-server inference, pass `InferenceControls` to
+`prepareNativeChat` or `prepareNativeGenerate` and their streaming
+counterparts. Start with `defaultInferenceControls` and set
+`inferenceRunner` to select a manifest. Set `inferenceTruncate` for
+prompt fitting and `inferenceShift` for context shifting. `Nothing` uses
+the server default and `Just False` sends an explicit false. The pinned
+server clears the runner selector when forwarding generation to a
+remote provider. The opt-in decoders return `InferenceReply` around
+each result, with model and creation time plus remote model and host
+when the provider supplies them.
+
+Both Native Chat operations accept an optional list of
+`NativeToolDefinition` values between `InferenceControls` and
+`ChatInput`. Each declaration contains the outer `type`, optional
+Aeson `Value` for `items`, and optional `NativeToolFunction` for
+`function`. A template-only declaration can omit `function`. Within
+`NativeToolFunction`, each member is optional, and
+`nativeToolFunctionName = Just ""` sends an explicit empty name. Go
+chat templates can read the outer fields and see an empty function name
+when the function or name is omitted or the name is explicitly empty.
+`Nothing` uses the ordinary tools in `ChatInput`. A supplied list
+replaces them, and `Just []` sends `"tools":[]` in both modes. In the
+pinned Go chat-template path, `{{ json .Tools }}` renders `[]` for an
+explicit empty array and `null` when the request omits `tools`.
+
+Both Native Generate operations accept an optional Go prompt template
+override followed by the deprecated `Maybe [Int64]` continuation
+vector. `Nothing` omits `context` and `Just []` sends an empty array
+explicitly. Read `generateContext` from the `NativeGenerateFinal` inside
+the single result or stream terminal record and pass it to the next
+request. `nativeGenerateCompletion` gives the output delta and metrics.
+The pinned server rejects a template override or nonempty context
+in raw mode and omits the continuation vector in local raw replies.
+
+`prepareEmbedWithRunner` takes a runner and an `EmbedRequest` and
+uses the local embedding profile, including ordered media batches and
+load-only empty input. `prepareNativeTags` adds typed capabilities and
+manifest details to each catalogue entry. `prepareNativePS` adds the
+runner to each loaded model row. Both return `Reply` with the original
+response bytes.
+
+Use `nativeSystemOneFromRequest` to reuse a `SystemOneRequest`, or
+`nativeSystemOneRequest` to submit JSON state, including scalars, and
+questions with optional JSON instructions. The latter preserves the
+original state and question bytes. Choice criteria require at least one
+nonblank alternative key and accept JSON descriptions. Noul criteria can
+be omitted, be null, or give JSON descriptions under `true` and `false`.
+Score criteria accept 1–255 JSON values. The server applies the selected
+renderer's limits.
+`prepareNativeSystemOne` takes an optional runner
+for the configured server. Its `Reply NativeSystemOneReply` includes
+the bound answers in submitted question order, usage and the optional
+cached prompt count. `NativeScoreAnswer` returns the received legend as
+`[Value]` in scale order, including structured values from Clef and rendered
+strings from Kev. Legend and probability keys must cover the submitted
+scale indices. For string-only criteria, the legend must contain the
+original labels or the labels trimmed by Go's `strings.TrimSpace`. The score is
+preserved with a float64 rounding allowance at the scale's upper endpoint.
+For up to 255 probabilities that are all multiples of `0.0001`, the decoder
+allows a total difference from one of `0.00005` per alternative when that
+exceeds the fixed `0.0001` tolerance. The legacy
+`prepareSystemOne` uses string score criteria and legends, lists answers by sorted name and uses its fixed
+`0.0001` tolerance. The opt-in decoder rejects error envelopes
+containing success fields, including `prompt_eval_cached_count`.
+
+`decodeNativeError` interprets fields from an original error body or NDJSON
+record. For local Create, Chat or Generate, a failure before any progress
+can return HTTP 503 with `{"error":"runtime unavailable"}`. Once the HTTP
+200 stream starts, a failure ends it with an NDJSON record such as
+`{"error":"runtime unavailable"}`. The transport supplies the HTTP status.
+Remote-backed Chat and Generate can also return Go `StatusError`, for example
+`{"StatusCode":429,"Status":"429 Too Many Requests","error":"rate limited"}`.
+The opt-in decoder projects these two fields as `nativeErrorStatus` and
+`nativeErrorStatusText`. It reads `signin_url` from sign-in errors and
+preserves the original error text. `prepareMe`, `prepareSignout`,
+`prepareDisconnect`, `prepareWebSearchExperimental` and
+`prepareWebFetchExperimental` redact provider errors at HTTP 200 and
+their documented error statuses. `prepareModelRecommendations` redacts
+provider errors at HTTP 200.
+See the [field inventory](native-coverage.md#field-inventory-at-v04019).
+
+With `ConfiguredServer`, `prepareBalance` and `prepareUsage` preserve
+the provider text in `ProviderError` when HTTP 200 contains a valid error
+envelope. Their `singleResponse` accepts only HTTP 200 and returns
+`UnexpectedStatus` for other statuses, including HTTP 401.
 
 ## Local account, session and experimental operations
 
