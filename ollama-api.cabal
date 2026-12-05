@@ -12,8 +12,8 @@ description:    Prepare native Ollama requests and interpret status codes, JSON 
                 model discovery and management, System One, account and web operations.
                 Applications supply transport, credentials and resource management.
 category:       Development
-homepage:       https://github.com/MarekDudek/ollama-api#readme
-bug-reports:    https://github.com/MarekDudek/ollama-api/issues
+homepage:       https://github.com/black-belt-badger/ollama-api#readme
+bug-reports:    https://github.com/black-belt-badger/ollama-api/issues
 author:         Marek Dudek
 maintainer:     Marek Dudek <marek.dudek@gmail.com>
 copyright:      2026 Marek Dudek
@@ -33,7 +33,7 @@ extra-doc-files:
 
 source-repository head
   type: git
-  location: https://github.com/MarekDudek/ollama-api
+  location: https://github.com/black-belt-badger/ollama-api
 
 library
   exposed-modules:

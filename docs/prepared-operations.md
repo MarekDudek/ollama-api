@@ -192,7 +192,7 @@ and signatures. The PVP notes distinguish changes to observed behavior from
 changes that would require a major version under the Haskell PVP.
 [Legacy codec](../src/Ollama/Generate.hs) ·
 [Legacy projections](../src/Ollama/GenerationFields.hs) ·
-[Prepared baseline](https://github.com/MarekDudek/ollama-api/blob/5965f650a216f79d350f7cdf71206684891fb6d4/src/Ollama/Internal/NativeInference.hs) ·
+[Prepared baseline](https://github.com/black-belt-badger/ollama-api/blob/5965f650a216f79d350f7cdf71206684891fb6d4/src/Ollama/Internal/NativeInference.hs) ·
 [Haskell PVP](https://pvp.haskell.org/#version-numbers)
 
 ### 1. Request object key order
