@@ -1,0 +1,8 @@
+snapshot: lts-24.67
+compiler: ghc-9.14.2
+require-stack-version: "== 3.11.1"
+extra-deps:
+  - tagged-0.8.11
+  - unordered-containers-0.2.21.1
+packages:
+  - ../..

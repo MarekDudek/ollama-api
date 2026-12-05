@@ -13,7 +13,7 @@ module Ollama.SystemOne
 
 import Prelude
   ( Bool (False, True), Either (Left, Right), Eq, Int, Integer, Maybe (Just, Nothing), Ordering (LT)
-  , Show, String, abs, all, any, compare, dropWhile, either, elem, fail, foldl', fromInteger, length, max
+  , Show, String, abs, all, any, compare, dropWhile, either, elem, fail, fromInteger, length, max
   , maxBound, maybe, mempty, not, null, otherwise, pure, show, toInteger, traverse, ($), (.), (&&), (||)
   , (==), (/=), (<), (>), (<=), (>=), (+), (-), (*), (^), (<>), (<$>), (<*>), (>>=)
   )
@@ -29,6 +29,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString.Base64 as Base64 (encode)
 import qualified Data.ByteString.Lazy as LBS (ByteString)
 import Data.Char (isSpace)
+import Data.Foldable (foldl')
 import Data.Int (Int64)
 import Data.Scientific
   ( Scientific, base10Exponent, coefficient, toBoundedInteger )

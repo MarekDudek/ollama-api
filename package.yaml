@@ -11,7 +11,9 @@ github: MarekDudek/ollama-api
 author: Marek Dudek
 maintainer: "Marek Dudek <marek.dudek@gmail.com>"
 copyright: "2026 Marek Dudek"
-tested-with: GHC == 9.10.3
+tested-with: >-
+  GHC == 9.2.8, GHC == 9.4.8, GHC == 9.6.7,
+  GHC == 9.8.4, GHC == 9.10.3, GHC == 9.12.4
 license: MIT
 license-file: LICENSE
 extra-source-files:
@@ -23,7 +25,7 @@ extra-doc-files:
   - docs/native-coverage.md
   - docs/prepared-operations.md
 dependencies:
-  - base >= 4.20 && < 5
+  - base >= 4.16.4.0 && < 5
 ghc-options:
   - -Wall
   - -Wcompat
