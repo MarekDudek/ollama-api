@@ -53,7 +53,7 @@ allowedImports =
   , ("Data.ByteString.Lazy", "ByteString drop fromStrict length take toStrict")
   , ("Data.Char", "isHexDigit isSpace toLower")
   , ("Data.Fixed", "mod'")
-  , ("Data.Foldable", "traverse_")
+  , ("Data.Foldable", "foldl' traverse_")
   , ("Data.Int", "Int64")
   , ("Data.List.NonEmpty", "NonEmpty length toList")
   , ("Data.Maybe", "fromMaybe mapMaybe")
@@ -143,7 +143,7 @@ allowedImports =
   , ("Prelude",
       "$ && * + ++ - . /= < <$ <$> <*> <= <> =<< == > >= >>= ^ || \
       \Bool Bool.False Bool.True Char Double Either Either.Left Either.Right Eq Int Integer Maybe Maybe.Just Maybe.Nothing \
-      \Ordering Ordering.LT Show String abs all any compare const div dropWhile either elem fail fmap foldMap foldl' \
+      \Ordering Ordering.LT Show String abs all any compare const div dropWhile either elem fail fmap foldMap \
       \fromInteger id isInfinite length lookup map mapM_ max maxBound maybe mempty mod not null otherwise pure quot \
       \realToFrac reverse show snd toInteger traverse")
   , ("Text.Read", "readMaybe")

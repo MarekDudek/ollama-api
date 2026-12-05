@@ -21,7 +21,7 @@ license:        MIT
 license-file:   LICENSE
 build-type:     Simple
 tested-with:
-    GHC == 9.10.3
+    GHC == 9.2.8, GHC == 9.4.8, GHC == 9.6.7, GHC == 9.8.4, GHC == 9.10.3, GHC == 9.12.4
 extra-source-files:
     package.yaml
     examples/Offline.hs
@@ -68,7 +68,7 @@ library
   ghc-options: -Wall -Wcompat
   build-depends:
       aeson >=2.2 && <3
-    , base >=4.20 && <5
+    , base >=4.16.4.0 && <5
     , base64-bytestring >=1.2 && <2
     , bytestring >=0.12 && <1
     , network-uri >=2.6 && <3
@@ -87,7 +87,7 @@ test-suite ollama-api-native-test
   ghc-options: -Wall -Wcompat
   build-depends:
       aeson >=2.2 && <3
-    , base >=4.20 && <5
+    , base >=4.16.4.0 && <5
     , bytestring >=0.12 && <1
     , hspec ==2.*
     , ollama-api
@@ -103,7 +103,7 @@ test-suite ollama-api-test
   build-depends:
       QuickCheck ==2.15.0.1
     , aeson >=2.2 && <3
-    , base >=4.20 && <5
+    , base >=4.16.4.0 && <5
     , bytestring >=0.12 && <1
     , hspec ==2.*
     , ollama-api

@@ -15,16 +15,32 @@ concurrency:
 
 jobs:
   verify:
-    name: Strict package and external consumer
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ghc: '9.10.3'
+            name: Strict package and external consumer
+          - ghc: '9.2.8'
+            name: Strict package and external consumer (GHC 9.2.8)
+          - ghc: '9.4.8'
+            name: Strict package and external consumer (GHC 9.4.8)
+          - ghc: '9.6.7'
+            name: Strict package and external consumer (GHC 9.6.7)
+          - ghc: '9.8.4'
+            name: Strict package and external consumer (GHC 9.8.4)
+          - ghc: '9.12.4'
+            name: Strict package and external consumer (GHC 9.12.4)
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Install pinned toolchain
+      - name: Install the pinned tools and import-policy compiler
         uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
         with:
           ghc-version: '9.10.3'
@@ -32,9 +48,24 @@ jobs:
           stack-version: '3.11.1'
           enable-stack: true
           cabal-update: false
+      - name: Record the import-policy compiler directory
+        run: |
+          policy_bin=$(dirname "$(readlink -f "$(command -v ghc)")")
+          test "$("$policy_bin/ghc" --numeric-version)" = '9.10.3'
+          printf 'OLLAMA_VERIFY_POLICY_GHC_BIN=%s\n' "$policy_bin" >> "$GITHUB_ENV"
+      - name: Install the matrix compiler
+        if: matrix.ghc != '9.10.3'
+        uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: '3.16.1.0'
+          stack-version: '3.11.1'
+          enable-stack: true
+          cabal-update: false
       - name: Verify source, archive and consumer
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GHC_VERSION: ${{ matrix.ghc }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          bash ci/verify.sh
+          bash ci/verify.sh "$GHC_VERSION"

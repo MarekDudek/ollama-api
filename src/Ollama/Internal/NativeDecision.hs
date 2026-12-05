@@ -20,6 +20,7 @@ import qualified Data.ByteString.Builder as Builder (byteString)
 import qualified Data.ByteString.Char8 as Char8 (dropWhile, uncons)
 import qualified Data.ByteString.Lazy as LBS (ByteString, drop, fromStrict, toStrict)
 import Data.Char (isSpace)
+import Data.Foldable (foldl')
 import Data.Int (Int64)
 import Data.Scientific (Scientific, base10Exponent, coefficient, normalize, toBoundedInteger)
 import Data.Text (Text)
@@ -35,7 +36,7 @@ import Ollama.SystemOne
   )
 import Prelude
   ( Bool, Char, Either (Left, Right), Eq, Maybe (Just, Nothing), Ordering (LT)
-  , Show, String, abs, all, any, compare, elem, fail, foldl', fromInteger, length, lookup, max, maybe, not, otherwise
+  , Show, String, abs, all, any, compare, elem, fail, fromInteger, length, lookup, max, maybe, not, otherwise
   , pure, reverse, show, toInteger, traverse
   , (.), (&&), (||), (==), (/=), (<), (>), (<=), (>=), (+), (-), (*), (^), (<>), (<$>), (<*>), (=<<), (>>=)
   )
