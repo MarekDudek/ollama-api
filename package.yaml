@@ -7,7 +7,7 @@ description: |
   model discovery and management, System One, account and web operations.
   Applications supply transport, credentials and resource management.
 category: Development
-github: MarekDudek/ollama-api
+github: black-belt-badger/ollama-api
 author: Marek Dudek
 maintainer: "Marek Dudek <marek.dudek@gmail.com>"
 copyright: "2026 Marek Dudek"
